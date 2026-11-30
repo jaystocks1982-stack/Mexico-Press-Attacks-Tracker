@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mexico Press Attacks Tracker</title>
+<style>
+  :root {
+    --bg: #f4f2ee;
+    --card: #ffffff;
+    --ink: #1c1b1a;
+    --muted: #6b6660;
+    --line: #e3ded6;
+    --accent: #8c1d18;
+    --accent-soft: #f7e9e7;
+    --ok: #1d6b3c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.45;
+  }
+  header {
+    background: var(--ink);
+    color: #fff;
+    padding: 18px 24px;
+  }
+  header h1 { margin: 0; font-size: 20px; font-weight: 650; }
+  header p { margin: 4px 0 0; font-size: 13px; color: #c9c4bd; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 24px 60px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 18px 0; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .card .num { font-size: 26px; font-weight: 700; }
+  .card .lbl { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .card.alert .num { color: var(--accent); }
+  section.panel {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 16px 18px; margin-bottom: 18px;
+  }
+  section.panel h2 { margin: 0 0 12px; font-size: 15px; font-weight: 650; }
+  form .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+  input, select, textarea {
+    width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px;
+    font: inherit; font-size: 14px; background: #fff; color: var(--ink);
+  }
+  textarea { min-height: 80px; resize: vertical; }
+  input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  .full { grid-column: 1 / -1; }
+  .btnrow { display: flex; gap: 10px; margin-top: 14px; flex-wrap: wrap; align-items: center; }
+  button {
+    font: inherit; font-size: 14px; padding: 9px 16px; border-radius: 7px; cursor: pointer;
+    border: 1px solid var(--line); background: #fff; color: var(--ink);
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: #701713; }
+  button.ghost:hover { background: var(--bg); }
+  button.danger { color: var(--accent); }
+  button.small { padding: 4px 10px; font-size: 12px; }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; }
+  .toolbar > div { min-width: 160px; flex: 1; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  tr:hover td { background: #faf8f5; }
+  .tag {
+    display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px;
+    background: var(--accent-soft); color: var(--accent); font-weight: 600; white-space: nowrap;
+  }
+  .tag.gray { background: #efedea; color: var(--muted); }
+  .tag.ok { background: #e5f2e9; color: var(--ok); }
+  a { color: var(--accent); }
+  .bars { display: flex; flex-direction: column; gap: 6px; }
+  .bar-row { display: grid; grid-template-columns: 190px 1fr 34px; gap: 10px; align-items: center; font-size: 13px; }
+  .bar-track { background: #efedea; border-radius: 5px; height: 16px; overflow: hidden; }
+  .bar-fill { background: var(--accent); height: 100%; border-radius: 5px; min-width: 2px; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 800px) { .two-col { grid-template-columns: 1fr; } }
+  .empty { text-align: center; color: var(--muted); padding: 30px 10px; }
+  .muted { color: var(--muted); font-size: 12.5px; }
+  .hidden { display: none; }
+  #formPanel.collapsed form, #formPanel.collapsed .btnrow { display: none; }
+  .src-link { word-break: break-all; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mexico Press Attacks Tracker</h1>
+  <p>Local, private database of attacks against journalists in Mexico. All data stays in this browser on this device — nothing is sent anywhere.</p>
+</header>
+<main>
+  <div class="cards" id="statsCards"></div>
+
+  <section class="panel" id="formPanel">
+    <h2 id="formTitle">Add an incident</h2>
+    <form id="incidentForm">
+      <div class="grid">
+        <div>
+          <label for="f-date">Date of incident *</label>
+          <input type="date" id="f-date" required>
+        </div>
+        <div>
+          <label for="f-state">State *</label>
+          <select id="f-state" required></select>
+        </div>
+        <div>
+          <label for="f-municipality">Municipality / city</label>
+          <input type="text" id="f-municipality" placeholder="e.g. Veracruz, Tijuana, Chilpancingo">
+        </div>
+        <div>
+          <label for="f-victim">Journalist / media worker name *</label>
+          <input type="text" id="f-victim" required placeholder="Full name">
+        </div>
+        <div>
+          <label for="f-outlet">Media outlet</label>
+          <input type="text" id="f-outlet" placeholder="e.g. Diario de Veracruz, freelance">
+        </div>
+        <div>
+          <label for="f-role">Role</label>
+          <input type="text" id="f-role" placeholder="e.g. reporter, photographer, editor, fixer">
+        </div>
+        <div>
+          <label for="f-type">Type of attack *</label>
+          <select id="f-type" required></select>
+        </div>
+        <div>
+          <label for="f-perp">Alleged perpetrator</label>
+          <select id="f-perp"></select>
+        </div>
+        <div>
+          <label for="f-perpDetail">Perpetrator details</label>
+          <input type="text" id="f-perpDetail" placeholder="e.g. municipal police, Gulf Cartel, unknown">
+        </div>
+        <div>
+          <label for="f-status">Verification status</label>
+          <select id="f-status"></select>
+        </div>
+        <div>
+          <label for="f-source">Source (news article URL)</label>
+          <input type="url" id="f-source" placeholder="https://...">
+        </div>
+        <div class="full">
+          <label for="f-notes">Notes / description</label>
+          <textarea id="f-notes" placeholder="What happened, context, injuries, prior threats, case status..."></textarea>
+        </div>
+      </div>
+      <div class="btnrow">
+        <button type="submit" class="primary" id="saveBtn">Save incident</button>
+        <button type="button" class="ghost hidden" id="cancelEditBtn">Cancel edit</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Records <span class="muted" id="recordCount"></span></h2>
+    <div class="toolbar" style="margin-bottom: 12px;">
+      <div>
+        <label for="q">Search</label>
+        <input type="search" id="q" placeholder="Name, outlet, place, notes...">
+      </div>
+      <div>
+        <label for="fYear">Year</label>
+        <select id="fYear"><option value="">All years</option></select>
+      </div>
+      <div>
+        <label for="fState">State</label>
+        <select id="fState"><option value="">All states</option></select>
+      </div>
+      <div>
+        <label for="fType">Attack type</label>
+        <select id="fType"><option value="">All types</option></select>
+      </div>
+      <div>
+        <label>&nbsp;</label>
+        <button type="button" class="ghost" id="clearFilters">Clear</button>
+      </div>
+    </div>
+    <div style="overflow-x: auto;">
+      <table id="recordsTable">
+        <thead>
+          <tr>
+            <th>Date</th><th>Journalist</th><th>Outlet</th><th>Attack</th>
+            <th>State</th><th>Status</th><th>Source</th><th></th>
+          </tr>
+        </thead>
+        <tbody id="recordsBody"></tbody>
+      </table>
+      <div class="empty hidden" id="emptyState">
+        <p>No records yet.</p>
+        <button type="button" class="primary" id="sampleBtn">Load 3 sample records</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Overview</h2>
+    <div class="two-col">
+      <div>
+        <h2 style="margin-bottom:8px;">By attack type</h2>
+        <div class="bars" id="typeBars"></div>
+      </div>
+      <div>
+        <h2 style="margin-bottom:8px;">By state (top 10)</h2>
+        <div class="bars" id="stateBars"></div>
+      </div>
+    </div>
+    <h2 style="margin:18px 0 8px;">By year</h2>
+    <div class="bars" id="yearBars"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Backup &amp; export</h2>
+    <p class="muted">Your data lives only in this browser. Export regularly to keep a safe copy.</p>
+    <div class="btnrow">
+      <button type="button" id="exportJson">Export JSON</button>
+      <button type="button" id="exportCsv">Export CSV</button>
+      <button type="button" id="importBtn">Import JSON...</button>
+      <input type="file" id="importFile" accept="application/json,.json" class="hidden">
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+
+/* ---------------- Reference data ---------------- */
+const STATES = [
+  "Aguascalientes","Baja California","Baja California Sur","Campeche","Chiapas","Chihuahua",
+  "Ciudad de México","Coahuila","Colima","Durango","Estado de México","Guanajuato","Guerrero",
+  "Hidalgo","Jalisco","Michoacán","Morelos","Nayarit","Nuevo León","Oaxaca","Puebla",
+  "Querétaro","Quintana Roo","San Luis Potosí","Sinaloa","Sonora","Tabasco","Tamaulipas",
+  "Tlaxcala","Veracruz","Yucatán","Zacatecas"
+];
+const ATTACK_TYPES = [
+  "Killing","Disappearance","Physical assault","Threat / intimidation",
+  "Online harassment / cyberattack","Surveillance / spying","Judicial harassment",
+  "Arbitrary detention","Equipment confiscation or destruction","Raid on home or office","Other"
+];
+const PERPETRATORS = [
+  "Organized crime","State actor (authorities)","Political actor","Private actor",
+  "Unknown","Other"
+];
+const STATUSES = ["Confirmed","Unconfirmed","Under investigation"];
+
+/* ---------------- Storage (IndexedDB with localStorage fallback) ---------------- */
+const DB_NAME = "press-attacks-mexico";
+const STORE = "incidents";
+const LS_KEY = "pressAttacksMexico.v1";
+let db = null;
+let useLocalStorage = false;
+let records = [];
+
+function openDB() {
+  return new Promise((resolve) => {
+    if (!("indexedDB" in window)) { useLocalStorage = true; return resolve(); }
+    let settled = false;
+    const fallback = () => {
+      if (!settled) { settled = true; useLocalStorage = true; db = null; resolve(); }
+    };
+    // Never let a slow/blocked IndexedDB open freeze the UI: fall back to localStorage.
+    setTimeout(fallback, 1500);
+    try {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = (e) => {
+        e.target.result.createObjectStore(STORE, { keyPath: "id" });
+      };
+      req.onsuccess = () => { if (!settled) { settled = true; db = req.result; resolve(); } };
+      req.onerror = fallback;
+      req.onblocked = fallback;
+    } catch (e) { fallback(); }
+  });
+}
+function lsGet() {
+  try { return JSON.parse(localStorage.getItem(LS_KEY) || "[]"); }
+  catch (e) { return []; }
+}
+function lsSet() {
+  localStorage.setItem(LS_KEY, JSON.stringify(records));
+}
+async function loadAll() {
+  if (useLocalStorage) { records = lsGet(); return; }
+  records = await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readonly");
+    const req = tx.objectStore(STORE).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function saveRecord(rec) {
+  if (useLocalStorage) {
+    const i = records.findIndex(r => r.id === rec.id);
+    if (i >= 0) records[i] = rec; else records.push(rec);
+    lsSet(); return;
+  }
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).put(rec);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+  const i = records.findIndex(r => r.id === rec.id);
+  if (i >= 0) records[i] = rec; else records.push(rec);
+}
+async function deleteRecord(id) {
+  if (useLocalStorage) {
+    records = records.filter(r => r.id !== id); lsSet(); return;
+  }
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE, "readwrite");
+    tx.objectStore(STORE).delete(id);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+  records = records.filter(r => r.id !== id);
+}
+
+/* ---------------- Helpers ---------------- */
+const $ = (id) => document.getElementById(id);
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function uid() {
+  return "id-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 9);
+}
+function fillSelect(sel, values, placeholder) {
+  sel.innerHTML = (placeholder ? '<option value="">' + esc(placeholder) + "</option>" : "") +
+    values.map(v => '<option value="' + esc(v) + '">' + esc(v) + "</option>").join("");
+}
+
+/* ---------------- Form ---------------- */
+let editingId = null;
+
+function readForm() {
+  return {
+    id: editingId || uid(),
+    date: $("f-date").value,
+    state: $("f-state").value,
+    municipality: $("f-municipality").value.trim(),
+    victim: $("f-victim").value.trim(),
+    outlet: $("f-outlet").value.trim(),
+    role: $("f-role").value.trim(),
+    type: $("f-type").value,
+    perpetrator: $("f-perp").value,
+    perpetratorDetail: $("f-perpDetail").value.trim(),
+    status: $("f-status").value || "Unconfirmed",
+    source: $("f-source").value.trim(),
+    notes: $("f-notes").value.trim(),
+    createdAt: editingId ? (records.find(r => r.id === editingId) || {}).createdAt : new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+}
+function resetForm() {
+  editingId = null;
+  $("incidentForm").reset();
+  $("formTitle").textContent = "Add an incident";
+  $("saveBtn").textContent = "Save incident";
+  $("cancelEditBtn").classList.add("hidden");
+}
+function loadIntoForm(rec) {
+  editingId = rec.id;
+  $("f-date").value = rec.date || "";
+  $("f-state").value = rec.state || "";
+  $("f-municipality").value = rec.municipality || "";
+  $("f-victim").value = rec.victim || "";
+  $("f-outlet").value = rec.outlet || "";
+  $("f-role").value = rec.role || "";
+  $("f-type").value = rec.type || "";
+  $("f-perp").value = rec.perpetrator || "";
+  $("f-perpDetail").value = rec.perpetratorDetail || "";
+  $("f-status").value = rec.status || "Unconfirmed";
+  $("f-source").value = rec.source || "";
+  $("f-notes").value = rec.notes || "";
+  $("formTitle").textContent = "Edit incident";
+  $("saveBtn").textContent = "Save changes";
+  $("cancelEditBtn").classList.remove("hidden");
+  $("formPanel").classList.remove("collapsed");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+/* ---------------- Rendering ---------------- */
+function statusTag(s) {
+  const cls = s === "Confirmed" ? "ok" : (s === "Unconfirmed" ? "" : "gray");
+  return '<span class="tag ' + cls + '">' + esc(s) + "</span>";
+}
+function renderTable() {
+  const q = $("q").value.trim().toLowerCase();
+  const y = $("fYear").value, st = $("fState").value, ty = $("fType").value;
+  let list = records.filter(r => {
+    if (y && !(r.date || "").startsWith(y)) return false;
+    if (st && r.state !== st) return false;
+    if (ty && r.type !== ty) return false;
+    if (q) {
+      const hay = [r.victim, r.outlet, r.municipality, r.notes, r.perpetratorDetail, r.role]
+        .join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  list.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  $("recordCount").textContent = "— showing " + list.length + " of " + records.length;
+  $("recordsBody").innerHTML = list.map(r => {
+    const src = r.source
+      ? '<a class="src-link" href="' + esc(r.source) + '" target="_blank" rel="noopener">link</a>'
+      : '<span class="muted">—</span>';
+    return "<tr>" +
+      "<td style='white-space:nowrap'>" + esc(r.date || "") + "</td>" +
+      "<td><strong>" + esc(r.victim || "") + "</strong>" +
+        (r.role ? '<div class="muted">' + esc(r.role) + "</div>" : "") + "</td>" +
+      "<td>" + esc(r.outlet || "—") + "</td>" +
+      '<td><span class="tag">' + esc(r.type || "") + "</span>" +
+        (r.perpetrator ? '<div class="muted">' + esc(r.perpetrator) + (r.perpetratorDetail ? " · " + esc(r.perpetratorDetail) : "") + "</div>" : "") + "</td>" +
+      "<td>" + esc(r.state || "") + (r.municipality ? '<div class="muted">' + esc(r.municipality) + "</div>" : "") + "</td>" +
+      "<td>" + statusTag(r.status || "Unconfirmed") + "</td>" +
+      "<td>" + src + "</td>" +
+      '<td style="white-space:nowrap">' +
+        '<button class="small ghost" onclick="editRecord(\'' + r.id + "')\">Edit</button> " +
+        '<button class="small danger" onclick="removeRecord(\'' + r.id + "')\">Delete</button>" +
+      "</td></tr>";
+  }).join("");
+  $("emptyState").classList.toggle("hidden", records.length > 0);
+}
+function barRows(counter, maxLabel) {
+  const entries = Object.entries(counter).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return '<div class="muted">No data yet.</div>';
+  const max = Math.max(...entries.map(e => e[1]));
+  return entries.map(([k, v]) =>
+    '<div class="bar-row"><div>' + esc(k) + '</div>' +
+    '<div class="bar-track"><div class="bar-fill" style="width:' + Math.round(100 * v / max) + '%"></div></div>' +
+    '<div class="muted">' + v + "</div></div>"
+  ).join("");
+}
+function renderStats() {
+  const now = new Date();
+  const yearAgo = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate()).toISOString().slice(0, 10);
+  const total = records.length;
+  const killings = records.filter(r => r.type === "Killing").length;
+  const disapp = records.filter(r => r.type === "Disappearance").length;
+  const recent = records.filter(r => (r.date || "") >= yearAgo).length;
+  const confirmed = records.filter(r => r.status === "Confirmed").length;
+  $("statsCards").innerHTML =
+    '<div class="card"><div class="num">' + total + '</div><div class="lbl">Total incidents</div></div>' +
+    '<div class="card alert"><div class="num">' + killings + '</div><div class="lbl">Killings</div></div>' +
+    '<div class="card alert"><div class="num">' + disapp + '</div><div class="lbl">Disappearances</div></div>' +
+    '<div class="card"><div class="num">' + recent + '</div><div class="lbl">Last 12 months</div></div>' +
+    '<div class="card"><div class="num">' + confirmed + '</div><div class="lbl">Confirmed</div></div>';
+  const byType = {}, byState = {}, byYear = {};
+  for (const r of records) {
+    byType[r.type || "Other"] = (byType[r.type || "Other"] || 0) + 1;
+    if (r.state) byState[r.state] = (byState[r.state] || 0) + 1;
+    const y = (r.date || "").slice(0, 4);
+    if (y) byYear[y] = (byYear[y] || 0) + 1;
+  }
+  $("typeBars").innerHTML = barRows(byType);
+  const topStates = Object.fromEntries(Object.entries(byState).sort((a, b) => b[1] - a[1]).slice(0, 10));
+  $("stateBars").innerHTML = barRows(topStates);
+  $("yearBars").innerHTML = barRows(byYear);
+}
+function renderYearFilter() {
+  const years = [...new Set(records.map(r => (r.date || "").slice(0, 4)).filter(Boolean))].sort().reverse();
+  const cur = $("fYear").value;
+  $("fYear").innerHTML = '<option value="">All years</option>' +
+    years.map(y => '<option value="' + y + '"' + (y === cur ? " selected" : "") + ">" + y + "</option>").join("");
+}
+function renderAll() { renderStats(); renderTable(); renderYearFilter(); }
+
+/* ---------------- Export / import ---------------- */
+function download(filename, text, mime) {
+  const blob = new Blob([text], { type: mime || "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function toCsv(rows) {
+  const cols = ["id","date","state","municipality","victim","outlet","role","type",
+    "perpetrator","perpetratorDetail","status","source","notes","createdAt","updatedAt"];
+  const q = v => '"' + String(v == null ? "" : v).replace(/"/g, '""') + '"';
+  return [cols.join(",")].concat(rows.map(r => cols.map(c => q(r[c])).join(","))).join("\r\n");
+}
+
+/* ---------------- Sample data ---------------- */
+const SAMPLES = [
+  { date: "2023-03-15", state: "Veracruz", municipality: "Veracruz", victim: "Example: María López",
+    outlet: "Example News", role: "reporter", type: "Threat / intimidation",
+    perpetrator: "Unknown", perpetratorDetail: "", status: "Unconfirmed", source: "",
+    notes: "SAMPLE RECORD — delete me. Threat received by phone after publishing a story on municipal corruption." },
+  { date: "2022-08-11", state: "Guerrero", municipality: "Chilpancingo", victim: "Example: José Ramírez",
+    outlet: "Example Daily", role: "photographer", type: "Physical assault",
+    perpetrator: "State actor (authorities)", perpetratorDetail: "municipal police", status: "Confirmed",
+    source: "https://example.org/article", notes: "SAMPLE RECORD — delete me. Beaten while covering a protest." },
+  { date: "2018-03-23", state: "Sinaloa", municipality: "Culiacán", victim: "Example: Carlos Domínguez",
+    outlet: "Example Column", role: "columnist", type: "Killing",
+    perpetrator: "Organized crime", perpetratorDetail: "", status: "Confirmed", source: "",
+    notes: "SAMPLE RECORD — delete me. Shot outside his home; case remains unsolved." }
+];
+
+/* ---------------- Events ---------------- */
+window.editRecord = function (id) {
+  const rec = records.find(r => r.id === id);
+  if (rec) loadIntoForm(rec);
+};
+window.removeRecord = function (id) {
+  const rec = records.find(r => r.id === id);
+  if (!rec) return;
+  if (confirm('Delete the record for "' + rec.victim + '" (' + rec.date + ")? This cannot be undone.")) {
+    deleteRecord(id).then(renderAll);
+  }
+};
+
+async function init() {
+  fillSelect($("f-state"), STATES, "Select a state");
+  fillSelect($("f-type"), ATTACK_TYPES, "Select type");
+  fillSelect($("f-perp"), PERPETRATORS, "Select perpetrator");
+  fillSelect($("f-status"), STATUSES, "");
+  $("f-status").value = "Unconfirmed";
+  fillSelect($("fState"), STATES, "All states");
+  fillSelect($("fType"), ATTACK_TYPES, "All types");
+
+  $("incidentForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const rec = readForm();
+    if (!rec.date || !rec.state || !rec.victim || !rec.type) return;
+    await saveRecord(rec);
+    resetForm();
+    renderAll();
+  });
+  $("cancelEditBtn").addEventListener("click", resetForm);
+  for (const id of ["q", "fYear", "fState", "fType"]) {
+    $(id).addEventListener("input", renderTable);
+  }
+  $("clearFilters").addEventListener("click", () => {
+    $("q").value = ""; $("fYear").value = ""; $("fState").value = ""; $("fType").value = "";
+    renderTable();
+  });
+  $("exportJson").addEventListener("click", () => {
+    download("press-attacks-mexico-" + new Date().toISOString().slice(0, 10) + ".json",
+      JSON.stringify({ exportedAt: new Date().toISOString(), records }, null, 2), "application/json");
+  });
+  $("exportCsv").addEventListener("click", () => {
+    download("press-attacks-mexico-" + new Date().toISOString().slice(0, 10) + ".csv", toCsv(records), "text/csv");
+  });
+  $("importBtn").addEventListener("click", () => $("importFile").click());
+  $("importFile").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      const incoming = Array.isArray(data) ? data : data.records;
+      if (!Array.isArray(incoming)) throw new Error("No records found in file");
+      let added = 0, updated = 0;
+      for (const rec of incoming) {
+        if (!rec.id) rec.id = uid();
+        const exists = records.some(r => r.id === rec.id);
+        await saveRecord(rec);
+        if (exists) updated++; else added++;
+      }
+      await loadAll();
+      renderAll();
+      alert("Import complete: " + added + " added, " + updated + " updated.");
+    } catch (err) {
+      alert("Import failed: " + err.message);
+    }
+    e.target.value = "";
+  });
+  $("sampleBtn").addEventListener("click", async () => {
+    for (const s of SAMPLES) {
+      await saveRecord(Object.assign({ id: uid(), status: s.status, createdAt: new Date().toISOString() }, s));
+    }
+    renderAll();
+  });
+
+  // Render the shell immediately, then load stored data and re-render.
+  renderAll();
+  await openDB();
+  await loadAll();
+  renderAll();
+}
+init();
+</script>
+</body>
+</html>

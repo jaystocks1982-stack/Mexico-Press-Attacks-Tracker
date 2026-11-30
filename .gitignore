@@ -1,0 +1,8 @@
+build/
+dist/
+__pycache__/
+*.spec
+selftest_result.txt
+db_path.txt
+db_created.txt
+*.pyc
