@@ -1,0 +1,2755 @@
+#!/usr/bin/env python3
+"""
+Mexico Press Attacks Tracker - native Windows desktop app.
+CustomTkinter GUI + SQLite. Fields, dropdown options and dashboard metrics
+mirror the web version (index.html).
+
+Run directly:   python app.py
+Self-test:      python app.py --selftest
+Print DB path:  python app.py --print-db-path
+
+The database is incidents.db next to the .exe (or next to this file when
+running from source). Override with the MPT_DB_PATH environment variable.
+"""
+
+# Enable Windows High-DPI scaling at startup, before any Tk root window exists,
+# so the whole Tkinter/CustomTkinter interface renders cleanly on 4K monitors.
+try:
+    import ctypes
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+except Exception:
+    pass
+
+# Stable AppUserModelID so Windows uses our custom icon in taskbar/alt-tab.
+try:
+    import ctypes
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MexicoPressAttacksTracker.App.1")
+except Exception:
+    pass
+
+
+def asset_path(name):
+    """Resolve a bundled asset (icon, flag, geojson) next to the exe when frozen."""
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, name)
+
+import csv
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import threading
+import unicodedata
+import uuid
+import webbrowser
+from datetime import date, datetime, timedelta
+
+# ---------------- Reference data (mirrors index.html) ----------------
+STATES = [
+    "Aguascalientes", "Baja California", "Baja California Sur", "Campeche",
+    "Chiapas", "Chihuahua", "Ciudad de México", "Coahuila", "Colima",
+    "Durango", "Estado de México", "Guanajuato", "Guerrero", "Hidalgo",
+    "Jalisco", "Michoacán", "Morelos", "Nayarit", "Nuevo León", "Oaxaca",
+    "Puebla", "Querétaro", "Quintana Roo", "San Luis Potosí", "Sinaloa",
+    "Sonora", "Tabasco", "Tamaulipas", "Tlaxcala", "Veracruz", "Yucatán",
+    "Zacatecas",
+]
+ATTACK_TYPES = [
+    "Killing", "Disappearance", "Physical assault", "Threat / intimidation",
+    "Online harassment / cyberattack", "Surveillance / spying",
+    "Judicial harassment", "Arbitrary detention",
+    "Equipment confiscation or destruction", "Raid on home or office", "Other",
+]
+PERPETRATORS = [
+    "Organized crime", "State actor (authorities)", "Political actor",
+    "Private actor", "Unknown", "Other",
+]
+STATUSES = ["Confirmed", "Unconfirmed", "Under investigation"]
+
+COLUMNS = [
+    "id", "date", "state", "municipality", "victim", "outlet", "role", "type",
+    "perpetrator", "perpetratorDetail", "status", "source", "notes",
+    "createdAt", "updatedAt", "cpj_documented", "carta_id",
+]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS incidents (
+  id TEXT PRIMARY KEY,
+  date TEXT NOT NULL,
+  state TEXT NOT NULL,
+  municipality TEXT,
+  victim TEXT NOT NULL,
+  outlet TEXT,
+  role TEXT,
+  type TEXT NOT NULL,
+  perpetrator TEXT,
+  perpetratorDetail TEXT,
+  status TEXT,
+  source TEXT,
+  notes TEXT,
+  createdAt TEXT,
+  updatedAt TEXT,
+  cpj_documented TEXT DEFAULT 'Pending',
+  carta_id TEXT DEFAULT ''
+);
+"""
+
+JOURNALIST_COLUMNS = ["id", "name", "age", "city", "state", "outlet", "role_title",
+                      "beat", "bio", "photo_filename", "cpj_documented", "carta_entry",
+                      "carta_id"]
+
+JOURNALISTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS journalists (
+  id TEXT PRIMARY KEY,
+  name TEXT UNIQUE,
+  age TEXT,
+  city TEXT,
+  state TEXT,
+  outlet TEXT,
+  role_title TEXT,
+  beat TEXT,
+  bio TEXT,
+  photo_filename TEXT,
+  cpj_documented TEXT,
+  carta_entry TEXT,
+  carta_id TEXT
+);
+"""
+
+ARTICLES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS journalist_articles (
+  id TEXT PRIMARY KEY,
+  journalist_id TEXT,
+  url TEXT,
+  outlet_name TEXT,
+  article_title TEXT,
+  date_added TEXT
+);
+"""
+
+ACCENT = "#991B1B"   # crimson: killing accents (table victim names, KPI bar)
+
+SAMPLES = [
+    {"date": "2023-03-15", "state": "Veracruz", "municipality": "Veracruz",
+     "victim": "Example: María López", "outlet": "Example News", "role": "reporter",
+     "type": "Threat / intimidation", "perpetrator": "Unknown", "perpetratorDetail": "",
+     "status": "Unconfirmed", "source": "",
+     "notes": "SAMPLE RECORD - delete me. Threat received by phone after publishing a story on municipal corruption."},
+    {"date": "2022-08-11", "state": "Guerrero", "municipality": "Chilpancingo",
+     "victim": "Example: José Ramírez", "outlet": "Example Daily", "role": "photographer",
+     "type": "Physical assault", "perpetrator": "State actor (authorities)",
+     "perpetratorDetail": "municipal police", "status": "Confirmed",
+     "source": "https://example.org/article",
+     "notes": "SAMPLE RECORD - delete me. Beaten while covering a protest."},
+    {"date": "2018-03-23", "state": "Sinaloa", "municipality": "Culiacán",
+     "victim": "Example: Carlos Domínguez", "outlet": "Example Column", "role": "columnist",
+     "type": "Killing", "perpetrator": "Organized crime", "perpetratorDetail": "",
+     "status": "Confirmed", "source": "",
+     "notes": "SAMPLE RECORD - delete me. Shot outside his home; case remains unsolved."},
+]
+
+
+# ---------------- Database layer ----------------
+def get_db_path():
+    env = os.environ.get("MPT_DB_PATH")
+    if env:
+        return env
+    if getattr(sys, "frozen", False):
+        # Flat onedir layout: the .exe sits directly in C:\Tools\MexicoPressTracker\
+        # next to _internal/, so data files live right beside the executable.
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "incidents.db")
+
+
+def _load_mpl():
+    """Import matplotlib + numpy lazily on first Overview use (not at startup)
+    and publish the names into module globals so the _draw_* helpers work."""
+    if globals().get("_MPL_LOADED"):
+        return
+    import matplotlib
+    matplotlib.use("TkAgg")
+    from matplotlib.figure import Figure
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+    import matplotlib.patches as mpatches
+    import matplotlib.colors as mcolors
+    import matplotlib.dates as mdates
+    import matplotlib.ticker as mticker
+    import numpy as np
+    from matplotlib.cm import ScalarMappable
+    globals().update(matplotlib=matplotlib, Figure=Figure,
+                     FigureCanvasTkAgg=FigureCanvasTkAgg,
+                     NavigationToolbar2Tk=NavigationToolbar2Tk,
+                     mpatches=mpatches, mcolors=mcolors, mdates=mdates,
+                     mticker=mticker, np=np, ScalarMappable=ScalarMappable)
+    globals()["_MPL_LOADED"] = True
+
+
+def journalist_id_for(name):
+    return "j-" + uuid.uuid5(uuid.NAMESPACE_URL, "mpt-journalist:" + (name or "")).hex[:16]
+
+
+def migrate(con):
+    """Non-destructive schema upgrade: adds columns/tables if missing and
+    backfills one journalist row per distinct incident victim. Never deletes
+    or overwrites existing incident records."""
+    con.execute(SCHEMA)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(incidents)").fetchall()}
+    if "cpj_documented" not in cols:
+        con.execute("ALTER TABLE incidents ADD COLUMN cpj_documented TEXT DEFAULT 'Pending'")
+    if "carta_id" not in cols:
+        con.execute("ALTER TABLE incidents ADD COLUMN carta_id TEXT DEFAULT ''")
+    con.execute(JOURNALISTS_SCHEMA)
+    con.execute(ARTICLES_SCHEMA)
+    names = [r[0] for r in con.execute(
+        "SELECT DISTINCT victim FROM incidents WHERE victim IS NOT NULL AND victim<>''").fetchall()]
+    for n in names:
+        row = con.execute("SELECT outlet, state FROM incidents WHERE victim=? LIMIT 1", (n,)).fetchone()
+        con.execute(
+            "INSERT OR IGNORE INTO journalists (id, name, outlet, state, cpj_documented) "
+            "VALUES (?,?,?,?,?)",
+            (journalist_id_for(n), n, row["outlet"] if row else "", row["state"] if row else "", "No"))
+    con.commit()
+
+
+def connect():
+    con = sqlite3.connect(get_db_path())
+    con.row_factory = sqlite3.Row
+    migrate(con)
+    return con
+
+
+# ---------------- Journalists / articles / photos / metadata ----------------
+def jrow_to_dict(r):
+    return {c: r[c] for c in JOURNALIST_COLUMNS}
+
+
+def get_journalist(con, jid):
+    r = con.execute("SELECT * FROM journalists WHERE id=?", (jid,)).fetchone()
+    return jrow_to_dict(r) if r else None
+
+
+def get_journalist_by_name(con, name):
+    r = con.execute("SELECT * FROM journalists WHERE name=?", (name,)).fetchone()
+    return jrow_to_dict(r) if r else None
+
+
+def upsert_journalist(con, rec):
+    con.execute(
+        "INSERT OR REPLACE INTO journalists (id,name,age,city,state,outlet,role_title,beat,bio,"
+        "photo_filename,cpj_documented,carta_entry,carta_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        tuple(rec.get(c, "") for c in JOURNALIST_COLUMNS))
+    con.commit()
+
+
+def ensure_journalist_for_incident(con, victim, outlet, state):
+    if not victim:
+        return
+    con.execute(
+        "INSERT OR IGNORE INTO journalists (id, name, outlet, state, cpj_documented) VALUES (?,?,?,?,?)",
+        (journalist_id_for(victim), victim, outlet or "", state or "", "No"))
+    con.commit()
+
+
+def incidents_for_journalist(con, name):
+    return [row_to_dict(r) for r in con.execute(
+        "SELECT * FROM incidents WHERE victim=? ORDER BY date ASC, createdAt ASC", (name,)).fetchall()]
+
+
+def list_articles(con, jid):
+    return [dict(r) for r in con.execute(
+        "SELECT * FROM journalist_articles WHERE journalist_id=? ORDER BY date_added DESC",
+        (jid,)).fetchall()]
+
+
+def add_article(con, jid, url, outlet_name, article_title):
+    aid = new_id()
+    con.execute(
+        "INSERT INTO journalist_articles (id,journalist_id,url,outlet_name,article_title,date_added) "
+        "VALUES (?,?,?,?,?,?)",
+        (aid, jid, url, outlet_name, article_title, datetime.now().isoformat()))
+    con.commit()
+    return aid
+
+
+def update_article(con, aid, url, outlet_name, article_title):
+    con.execute("UPDATE journalist_articles SET url=?, outlet_name=?, article_title=? WHERE id=?",
+                (url, outlet_name, article_title, aid))
+    con.commit()
+
+
+def delete_article(con, aid):
+    con.execute("DELETE FROM journalist_articles WHERE id=?", (aid,))
+    con.commit()
+
+
+def fetch_article_metadata(url):
+    """Fetch a news URL and extract og:site_name / og:title (fallback <title>)."""
+    import urllib.request
+    from bs4 import BeautifulSoup
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        html = resp.read(2_000_000)
+    soup = BeautifulSoup(html, "html.parser")
+
+    def meta(prop):
+        m = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
+        return (m.get("content") or "").strip() if m else ""
+
+    outlet = meta("og:site_name")
+    title = meta("og:title") or (soup.title.get_text(strip=True) if soup.title else "")
+    return outlet, title
+
+
+def photos_dir():
+    return os.path.join(os.path.dirname(get_db_path()), "photos")
+
+
+def save_portrait(src_path, jid):
+    """Copy + center-crop + resize a JPG/PNG into photos/<jid>.<ext> (240x240)."""
+    from PIL import Image
+    ext = os.path.splitext(src_path)[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png"):
+        raise ValueError("Only JPG or PNG photos are supported")
+    os.makedirs(photos_dir(), exist_ok=True)
+    dest = os.path.join(photos_dir(), jid + ext)
+    img = Image.open(src_path)
+    img = img.convert("RGB") if ext in (".jpg", ".jpeg") else img.convert("RGBA")
+    w, h = img.size
+    s = min(w, h)
+    img = img.crop(((w - s) // 2, (h - s) // 2, (w + s) // 2, (h + s) // 2)).resize((240, 240))
+    img.save(dest, quality=90)
+    return os.path.basename(dest)
+
+
+def build_case_pdf(path, j, incidents, articles):
+    """Render a clean PDF dossier: portrait, profile table, CPJ/CARTA status,
+    chronological incident history, and linked articles."""
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.units import inch
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as RLImage, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet
+    styles = getSampleStyleSheet()
+    doc = SimpleDocTemplate(path, pagesize=letter, leftMargin=0.8 * inch, rightMargin=0.8 * inch,
+                            topMargin=0.7 * inch, bottomMargin=0.7 * inch,
+                            title="Case File - " + (j["name"] or ""))
+    story = [Paragraph("Journalist Case File", styles["Title"]),
+             Paragraph(j["name"] or "", styles["Heading2"]), Spacer(1, 0.1 * inch)]
+    if j.get("photo_filename"):
+        photo = os.path.join(photos_dir(), j["photo_filename"])
+        if os.path.exists(photo):
+            from PIL import Image as PILImage
+            iw, ih = PILImage.open(photo).size
+            w = 1.4 * inch
+            story.append(RLImage(photo, width=w, height=w * ih / iw))
+            story.append(Spacer(1, 0.1 * inch))
+    profile = [[k, v or "—"] for k, v in [
+        ("Name", j["name"]), ("Age / birth year", j["age"]), ("City", j["city"]),
+        ("State", j["state"]), ("Outlet", j["outlet"]), ("Role", j["role_title"]),
+        ("Beat", j["beat"]), ("Bio", j["bio"]), ("CPJ documented", j["cpj_documented"]),
+        ("CARTA entry", j["carta_entry"]), ("CARTA ID", j["carta_id"])]]
+    t = Table(profile, colWidths=[1.6 * inch, 5.2 * inch])
+    t.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("BACKGROUND", (0, 0), (0, -1), colors.whitesmoke),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+    ]))
+    story += [t, Spacer(1, 0.2 * inch), Paragraph("Incident history (chronological)", styles["Heading3"])]
+    if not incidents:
+        story.append(Paragraph("No incidents recorded.", styles["BodyText"]))
+    for r in incidents:
+        line = (f"<b>{r['date']}</b> — {r['type']} | {r['municipality'] or '—'}, {r['state']} | "
+                f"Perpetrator: {r['perpetrator'] or '—'}"
+                + (f" ({r['perpetratorDetail']})" if r["perpetratorDetail"] else "")
+                + f" | Status: {r['status']} | CPJ: {r['cpj_documented'] or 'Pending'}"
+                + (f" | CARTA: {r['carta_id']}" if r["carta_id"] else ""))
+        story.append(Paragraph(line, styles["BodyText"]))
+        if r["notes"]:
+            story.append(Paragraph(r["notes"], styles["BodyText"]))
+        if r["source"]:
+            story.append(Paragraph(f"Source: {r['source']}", styles["BodyText"]))
+        story.append(Spacer(1, 0.08 * inch))
+    story += [Spacer(1, 0.1 * inch), Paragraph("Linked articles", styles["Heading3"])]
+    if not articles:
+        story.append(Paragraph("No articles linked.", styles["BodyText"]))
+    for a in articles:
+        story.append(Paragraph(
+            f"[{a['outlet_name'] or '—'}] {a['article_title'] or a['url']}"
+            f"<br/><font size=8>{a['url']}</font>", styles["BodyText"]))
+
+    def _footer(canvas, doc_):
+        """Subtle attribution footer on every page + page number."""
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+        canvas.setLineWidth(0.5)
+        canvas.line(0.8 * inch, 0.55 * inch, letter[0] - 0.8 * inch, 0.55 * inch)
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.HexColor("#64748B"))
+        canvas.drawString(0.8 * inch, 0.42 * inch,
+                          "© 2026 Jan-Albert Hootsen · Mexico Press Attacks Tracker "
+                          "(Confidential Research Dossier)")
+        canvas.drawRightString(letter[0] - 0.8 * inch, 0.42 * inch, "Page %d" % doc_.page)
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=_footer, onLaterPages=_footer)
+
+
+def new_id():
+    return "id-" + datetime.now().strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:8]
+
+
+def row_to_dict(r):
+    return {c: r[c] for c in COLUMNS}
+
+
+def all_records(con):
+    return [row_to_dict(r) for r in
+            con.execute("SELECT * FROM incidents ORDER BY date DESC, createdAt DESC").fetchall()]
+
+
+def list_records(con, search="", year="", state="", type_=""):
+    sql = "SELECT * FROM incidents WHERE 1=1"
+    params = []
+    if year:
+        sql += " AND substr(date,1,4)=?"
+        params.append(year)
+    if state:
+        sql += " AND state=?"
+        params.append(state)
+    if type_:
+        sql += " AND type=?"
+        params.append(type_)
+    if search:
+        sql += (" AND (victim LIKE ? OR outlet LIKE ? OR municipality LIKE ? OR notes LIKE ?"
+                " OR perpetratorDetail LIKE ? OR role LIKE ?)")
+        like = "%" + search + "%"
+        params += [like] * 6
+    sql += " ORDER BY date DESC, createdAt DESC"
+    return [row_to_dict(r) for r in con.execute(sql, params).fetchall()]
+
+
+def upsert(con, rec):
+    con.execute(
+        """INSERT OR REPLACE INTO incidents
+           (id,date,state,municipality,victim,outlet,role,type,perpetrator,
+            perpetratorDetail,status,source,notes,createdAt,updatedAt)
+           VALUES (:id,:date,:state,:municipality,:victim,:outlet,:role,:type,
+            :perpetrator,:perpetratorDetail,:status,:source,:notes,:createdAt,:updatedAt)""",
+        {c: rec.get(c, "") for c in COLUMNS})
+    con.commit()
+
+
+def delete_record(con, rid):
+    con.execute("DELETE FROM incidents WHERE id=?", (rid,))
+    con.commit()
+
+
+def distinct_years(con):
+    return [r[0] for r in con.execute(
+        "SELECT DISTINCT substr(date,1,4) AS y FROM incidents WHERE y IS NOT NULL AND y<>'' ORDER BY y DESC"
+    ).fetchall()]
+
+
+# ---------------- Metrics & export (mirror index.html dashboard) ----------------
+def compute_metrics(rows):
+    year_ago = (date.today() - timedelta(days=365)).isoformat()
+    by_type, by_state, by_year = {}, {}, {}
+    for r in rows:
+        t = r["type"] or "Other"
+        by_type[t] = by_type.get(t, 0) + 1
+        if r["state"]:
+            by_state[r["state"]] = by_state.get(r["state"], 0) + 1
+        y = (r["date"] or "")[:4]
+        if y:
+            by_year[y] = by_year.get(y, 0) + 1
+    top_states = dict(sorted(by_state.items(), key=lambda kv: kv[1], reverse=True)[:10])
+    return {
+        "total": len(rows),
+        "killings": sum(1 for r in rows if r["type"] == "Killing"),
+        "disappearances": sum(1 for r in rows if r["type"] == "Disappearance"),
+        "recent12": sum(1 for r in rows if (r["date"] or "") >= year_ago),
+        "confirmed": sum(1 for r in rows if r["status"] == "Confirmed"),
+        "by_type": dict(sorted(by_type.items(), key=lambda kv: kv[1], reverse=True)),
+        "by_state": top_states,
+        "by_year": dict(sorted(by_year.items())),
+    }
+
+
+def export_csv_text(rows):
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    w.writerow(COLUMNS)
+    for r in rows:
+        w.writerow([r.get(c, "") for c in COLUMNS])
+    return buf.getvalue()
+
+
+def export_json_text(rows):
+    return json.dumps({"exportedAt": datetime.now().isoformat(), "records": rows},
+                      ensure_ascii=False, indent=2)
+
+
+def import_records(con, data):
+    rows = data if isinstance(data, list) else data.get("records")
+    if not isinstance(rows, list):
+        raise ValueError("No records found in file")
+    existing = {r[0] for r in con.execute("SELECT id FROM incidents").fetchall()}
+    added = updated = 0
+    for rec in rows:
+        rec = {c: rec.get(c, "") for c in COLUMNS}
+        if not rec["id"]:
+            rec["id"] = new_id()
+        upsert(con, rec)
+        if rec["id"] in existing:
+            updated += 1
+        else:
+            added += 1
+    return added, updated
+
+
+def make_sample(s):
+    rec = {c: "" for c in COLUMNS}
+    rec.update(s)
+    rec["id"] = new_id()
+    rec["createdAt"] = datetime.now().isoformat()
+    rec["updatedAt"] = rec["createdAt"]
+    return rec
+
+
+def valid_date(s):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s or ""):
+        return False
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+# ---------------- Mexico GeoJSON helpers (choropleth, no geopandas) ----------------
+def geojson_path():
+    if getattr(sys, "frozen", False):
+        base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "mexico_states.geojson")
+
+
+GEO_NAME_MAP = {
+    "distrito federal": "Ciudad de México",
+    "mexico": "Estado de México",
+    "michoacan de ocampo": "Michoacán",
+    "veracruz de ignacio de la llave": "Veracruz",
+    "coahuila de zaragoza": "Coahuila",
+}
+
+
+def _norm(s):
+    return "".join(c for c in unicodedata.normalize("NFD", s or "")
+                   if unicodedata.category(c) != "Mn").lower().strip()
+
+
+def geo_name_to_state(name):
+    n = _norm(name)
+    if n in GEO_NAME_MAP:
+        return GEO_NAME_MAP[n]
+    for s in STATES:
+        if _norm(s) == n:
+            return s
+    return None
+
+
+# Shared burgundy-to-rose palette for every chart (bar, pie, map, timeline, ...)
+BURGUNDY_PALETTE = ["#580C1F", "#7A1228", "#9E1B32", "#B8334A", "#CC5268", "#DC788A", "#E8A0AD"]
+BURGUNDY = "#7A1228"
+BURGUNDY_HOVER = "#580C1F"
+
+# ---- Editorial light palette (newsroom redesign) ----
+PAGE_BG = "#F8FAFC"       # main window background (soft alabaster)
+CARD_BG = "#FFFFFF"       # cards, sidebar panel, table container, chart canvas
+CARD_BORDER = "#E2E8F0"   # crisp 1px border on all cards
+TRACK_BG = "#E2E8F0"      # pill-button track (Records | Overview, chart tabs)
+TRACK_TEXT = "#475569"    # inactive pill text on the track
+PRIMARY = "#881337"       # deep crimson-burgundy: primary actions + active pills only
+PRIMARY_HOVER = "#6B0F2B"
+INK = "#0F172A"           # bold numerals / headings
+INK_SOFT = "#1E293B"      # table cell text, secondary button text
+MUTED = "#64748B"         # muted slate labels + chart tick labels
+ROW_ALT = "#F8FAFC"       # zebra striping (white rows alternate with this)
+ROW_SEL = "#FFF1F2"       # soft rose selection highlight
+GRID_LINE = "#E2E8F0"     # table row gridlines + faint chart gridlines
+
+# ---- Light / Dark theme tables (active one lives in THEME) ----
+LIGHT = dict(
+    page="#F8FAFC", card="#FFFFFF", border="#E2E8F0", sub="#F8FAFC",
+    track="#E2E8F0", track_text="#475569", pill="#881337", pill_hover="#6B0F2B",
+    ink="#0F172A", ink_soft="#1E293B", muted="#64748B", kill="#991B1B",
+    sec_hover="#F1F5F9", sec_disabled_bg="#F1F5F9", sec_disabled_text="#94A3B8", sec_border="#CBD5E1",
+    row_alt="#F8FAFC", row_sel="#FFF1F2", grid="#E2E8F0", spine="#CBD5E1",
+    status_pills={"Confirmed": ("#DCFCE7", "#166534"), "Unconfirmed": ("#FEF3C7", "#92400E"),
+                  "Pending": ("#FEF3C7", "#92400E"), "Under investigation": ("#DBEAFE", "#1E40AF")},
+    doc_pills={"Yes": ("#DCFCE7", "#166534"), "In Progress": ("#FEF3C7", "#92400E"),
+               "Pending": ("#FEF3C7", "#92400E"), "No": ("#E2E8F0", "#475569")},
+    badge_kill=("#FEE2E2", "#991B1B"), badge_warn=("#FEF3C7", "#92400E"),
+    portrait_bg="#F1F5F9", portrait_fill="#CBD5E1",
+    chart=dict(fig="#FFFFFF", ax="#FFFFFF", text="#0F172A", text_soft="#1E293B",
+               tick="#64748B", grid="#E2E8F0", spine="#CBD5E1", map_zero="#F1F5F9",
+               map_edge="#FFFFFF", cell_text="#0F172A"),
+)
+DARK = dict(
+    page="#0B1120", card="#1E293B", border="#334155", sub="#172033",
+    track="#0F172A", track_text="#94A3B8", pill="#9F1239", pill_hover="#881337",
+    ink="#F8FAFC", ink_soft="#E2E8F0", muted="#94A3B8", kill="#F87171",
+    sec_hover="#334155", sec_disabled_bg="#172033", sec_disabled_text="#64748B", sec_border="#475569",
+    row_alt="#172033", row_sel="#3B121F", grid="#334155", spine="#475569",
+    status_pills={"Confirmed": ("#064E3B", "#6EE7B7"), "Unconfirmed": ("#451A03", "#FCD34D"),
+                  "Pending": ("#451A03", "#FCD34D"), "Under investigation": ("#1E3A8A", "#93C5FD")},
+    doc_pills={"Yes": ("#064E3B", "#6EE7B7"), "In Progress": ("#451A03", "#FCD34D"),
+               "Pending": ("#451A03", "#FCD34D"), "No": ("#334155", "#94A3B8")},
+    badge_kill=("#4A1520", "#FDA4AF"), badge_warn=("#451A03", "#FCD34D"),
+    portrait_bg="#0F172A", portrait_fill="#475569",
+    chart=dict(fig="#1E293B", ax="#1E293B", text="#E2E8F0", text_soft="#CBD5E1",
+               tick="#94A3B8", grid="#334155", spine="#475569", map_zero="#293548",
+               map_edge="#475569", cell_text="#E2E8F0"),
+)
+THEMES = {"light": LIGHT, "dark": DARK}
+
+
+def ui_settings_path():
+    """ui_settings.json lives next to incidents.db (same folder as the data)."""
+    return os.path.join(os.path.dirname(get_db_path()), "ui_settings.json")
+
+
+def load_ui_mode():
+    try:
+        with open(ui_settings_path(), encoding="utf-8") as fh:
+            mode = json.load(fh).get("theme")
+            if mode in THEMES:
+                return mode
+    except Exception:
+        pass
+    return "dark"   # default: dark newsroom mode
+
+
+def save_ui_mode(mode):
+    try:
+        with open(ui_settings_path(), "w", encoding="utf-8") as fh:
+            json.dump({"theme": mode}, fh)
+    except Exception:
+        pass
+
+
+THEME_MODE = [load_ui_mode()]
+THEME = dict(THEMES[THEME_MODE[0]])
+
+# Offline coordinates (lon, lat) of major Mexican municipalities for the hotspot overlay
+MUNI_COORDS = {
+    "Ciudad de México": (-99.1332, 19.4326), "Guadalajara": (-103.3496, 20.6597),
+    "Monterrey": (-100.3161, 25.6866), "Tijuana": (-117.0382, 32.5149),
+    "Mexicali": (-115.4678, 32.6245), "Culiacán": (-107.3940, 24.8080),
+    "Mazatlán": (-106.4230, 23.2494), "Ciudad Juárez": (-106.4850, 31.7333),
+    "Chihuahua": (-106.0689, 28.6330), "Hermosillo": (-110.9559, 29.0729),
+    "Nogales": (-110.9434, 31.3409), "Reynosa": (-98.2792, 26.0757),
+    "Nuevo Laredo": (-99.5077, 27.4833), "Matamoros": (-97.5036, 25.8707),
+    "Veracruz": (-96.1342, 19.1738), "Xalapa": (-96.9275, 19.5438),
+    "Coatzacoalcos": (-94.4608, 18.1520), "Poza Rica": (-97.4595, 20.5895),
+    "Acapulco": (-99.9231, 16.8531), "Chilpancingo": (-99.5006, 17.5506),
+    "Iguala": (-99.3387, 18.3458), "Oaxaca": (-96.7266, 17.0732),
+    "Juchitán": (-94.7286, 16.4344), "Puebla": (-98.1986, 19.0414),
+    "Tehuacán": (-97.7806, 18.4611), "Morelia": (-101.1883, 19.7006),
+    "Uruapan": (-102.0610, 19.4136), "Zamora": (-102.2836, 19.9836),
+    "León": (-101.6806, 21.1220), "Celaya": (-100.8128, 20.5228),
+    "Irapuato": (-101.2928, 20.8169), "Cuernavaca": (-99.2428, 18.9242),
+    "Toluca": (-99.5657, 19.2926), "Cancún": (-86.8515, 21.1619),
+    "Playa del Carmen": (-87.0739, 20.6296), "Mérida": (-89.6194, 20.9674),
+    "San Luis Potosí": (-100.9855, 22.1565), "Zacatecas": (-102.5832, 22.7709),
+    "Fresnillo": (-102.8681, 23.1742), "Aguascalientes": (-102.2916, 21.8818),
+    "Saltillo": (-100.9727, 25.4232), "Torreón": (-103.4070, 25.5428),
+    "Durango": (-104.6534, 24.0277), "Tuxtla Gutiérrez": (-93.1161, 16.7516),
+    "San Cristóbal de las Casas": (-92.6376, 16.7370), "Villahermosa": (-91.9161, 17.9894),
+    "Campeche": (-90.5349, 19.8459), "Chetumal": (-88.2962, 18.5001),
+    "Tepic": (-104.8957, 21.5117), "Colima": (-103.7240, 19.2453),
+    "Pachuca": (-98.7593, 20.0889), "Querétaro": (-100.3899, 20.5888),
+    "Tlaxcala": (-98.2375, 19.3144), "La Paz": (-110.3109, 24.1426),
+    "Los Cabos": (-109.6983, 23.0629),
+}
+MUNI_COORDS_NORM = {_norm(k): v for k, v in MUNI_COORDS.items()}
+
+
+def muni_coord(municipality, state, state_centroids):
+    """(lon, lat) for a municipality; falls back to the state centroid for unlisted towns."""
+    if municipality:
+        c = MUNI_COORDS_NORM.get(_norm(municipality))
+        if c:
+            return c
+    return state_centroids.get(state)
+
+
+# ---------------- Self-test (no GUI) ----------------
+def run_selftest():
+    os.environ["MPT_DB_PATH"] = os.path.join(tempfile.mkdtemp(prefix="mpt-selftest-"), "selftest.db")
+    results = []
+
+    def check(name, cond):
+        results.append((name, bool(cond)))
+
+    con = connect()
+    check("db file created at " + get_db_path(), os.path.exists(get_db_path()))
+    for s in SAMPLES:
+        upsert(con, make_sample(s))
+    migrate(con)  # backfill journalists from the incidents just inserted
+    rows = all_records(con)
+    check("3 sample records stored", len(rows) == 3)
+    m = compute_metrics(rows)
+    check("metric total=3", m["total"] == 3)
+    check("metric killings=1", m["killings"] == 1)
+    check("metric confirmed=2", m["confirmed"] == 2)
+    check("by_type Killing=1", m["by_type"].get("Killing") == 1)
+    check("by_state Veracruz=1", m["by_state"].get("Veracruz") == 1)
+    check("by_year 2018=1", m["by_year"].get("2018") == 1)
+    f = list_records(con, search="carlos")
+    check("search filter finds Carlos", len(f) == 1 and "Carlos" in f[0]["victim"])
+    check("type filter Killing", len(list_records(con, type_="Killing")) == 1)
+    check("state filter Sinaloa", len(list_records(con, state="Sinaloa")) == 1)
+    check("year filter 2022", len(list_records(con, year="2022")) == 1)
+    csv_text = export_csv_text(rows)
+    check("csv header matches web columns", csv_text.split("\r\n")[0] == ",".join(COLUMNS))
+    check("csv escaping quotes", '""' in export_csv_text([{**rows[0], "victim": 'A "q", n'}]))
+    data = json.loads(export_json_text(rows))
+    check("json roundtrip 3 records", len(data["records"]) == 3 and "exportedAt" in data)
+    delete_record(con, rows[0]["id"])
+    added, updated = import_records(con, data)
+    check("json import merges by id", len(all_records(con)) == 3 and added == 1 and updated == 2)
+    delete_record(con, rows[1]["id"])
+    delete_record(con, rows[2]["id"])
+    check("delete works", len(all_records(con)) == 1)
+    check("distinct years", distinct_years(con) == sorted(distinct_years(con), reverse=True))
+    check("date validation rejects bad input", not valid_date("2024-13-40") and valid_date("2024-05-01"))
+    # --- schema upgrade / dossiers ---
+    cols = {r[1] for r in con.execute("PRAGMA table_info(incidents)").fetchall()}
+    check("incidents has cpj_documented col", "cpj_documented" in cols)
+    check("incidents has carta_id col", "carta_id" in cols)
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    check("journalists + articles tables exist", "journalists" in tables and "journalist_articles" in tables)
+    js = con.execute("SELECT * FROM journalists").fetchall()
+    check("journalists backfilled from incidents (3)", len(js) == 3)
+    migrate(con)
+    check("migrate idempotent (still 3)", len(con.execute("SELECT * FROM journalists").fetchall()) == 3)
+    j0 = jrow_to_dict(js[0])
+    j0.update({"age": "45", "role_title": "Reporter", "beat": "Crime / Nota Roja",
+               "cpj_documented": "Yes", "carta_entry": "Yes", "carta_id": "CARTA-001"})
+    upsert_journalist(con, j0)
+    check("journalist upsert", get_journalist(con, j0["id"])["carta_id"] == "CARTA-001")
+    check("journalist by name", get_journalist_by_name(con, j0["name"])["id"] == j0["id"])
+    incs = incidents_for_journalist(con, j0["name"])
+    check("timeline chronological", [r["date"] for r in incs] == sorted(r["date"] for r in incs))
+    aid = add_article(con, j0["id"], "https://example.org/a", "Example", "Story")
+    arts = list_articles(con, j0["id"])
+    check("article added", len(arts) == 1 and arts[0]["outlet_name"] == "Example")
+    update_article(con, aid, "https://example.org/a", "Example2", "Story2")
+    check("article update", list_articles(con, j0["id"])[0]["article_title"] == "Story2")
+    delete_article(con, aid)
+    check("article delete", len(list_articles(con, j0["id"])) == 0)
+    tmp = os.path.join(tempfile.mkdtemp(), "a.html")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write('<html><head><meta property="og:site_name" content="TestOutlet">'
+                 '<meta property="og:title" content="Test Headline"></head><body></body></html>')
+    from pathlib import Path
+    outlet, title = fetch_article_metadata(Path(tmp).as_uri())
+    check("og:site_name/og:title extraction", outlet == "TestOutlet" and title == "Test Headline")
+    ok = all(c for _, c in results)
+    lines = [("PASS " if passed else "FAIL ") + name for name, passed in results]
+    lines.append("SELFTEST " + ("OK" if ok else "FAILED"))
+    for line in lines:
+        print(line)
+    if getattr(sys, "frozen", False):
+        # windowed exe has no console: write results next to the exe instead
+        log = os.path.join(os.path.dirname(sys.executable), "selftest_result.txt")
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    sys.exit(0 if ok else 1)
+
+
+# ---------------- GUI ----------------
+def build_gui():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+    import customtkinter as ctk
+    ctk.set_widget_scaling(0.85)   # stop CTk double-scaling on top of Windows DPI awareness
+    # NOTE: matplotlib/numpy load lazily via _load_mpl() on first Overview use;
+    # reportlab/bs4/PIL are already imported inside the functions that need them.
+
+    ctk.set_appearance_mode(THEME_MODE[0])
+    try:
+        ctk.set_default_color_theme(asset_path("theme_burgundy.json"))  # burgundy focus/checkbox accents
+    except Exception:
+        ctk.set_default_color_theme("blue")
+
+    # Active palette, resolved once per build (theme toggle rebuilds the UI).
+    # Local aliases shadow the module-level light constants inside build_gui.
+    PAGE_BG = THEME["page"]; CARD_BG = THEME["card"]; CARD_BORDER = THEME["border"]
+    TRACK_BG = THEME["track"]; TRACK_TEXT = THEME["track_text"]
+    PRIMARY = THEME["pill"]; PRIMARY_HOVER = THEME["pill_hover"]
+    INK = THEME["ink"]; INK_SOFT = THEME["ink_soft"]; MUTED = THEME["muted"]
+    ROW_ALT = THEME["sub"]; ROW_SEL = THEME["row_sel"]; GRID_LINE = THEME["grid"]
+    ACCENT = THEME["kill"]
+    CH = THEME["chart"]
+
+    def apply_icon(win):
+        """Set the custom .ico on a window; re-applied after 200ms because
+        CustomTkinter can overwrite it with its default blue square."""
+        try:
+            win.iconbitmap(asset_path("app_icon.ico"))
+        except Exception:
+            pass
+        win.after(200, lambda: _try_icon(win))
+
+    def _try_icon(win):
+        try:
+            win.iconbitmap(asset_path("app_icon.ico"))
+        except Exception:
+            pass
+
+    # ---- Explicit button palettes: crimson reserved for primary actions only ----
+    # Built from THEME at call time so a live theme switch re-colors via role tags.
+    PRIMARY_CRIMSON = PRIMARY          # all primary actions use the theme's crimson
+    PRIMARY_CRIMSON_HOVER = PRIMARY_HOVER
+    PRIMARY_BLUE = PRIMARY
+    PRIMARY_BLUE_HOVER = PRIMARY_HOVER
+
+    def make_secondary_btn(master, text, command=None, **kw):
+        opts = dict(fg_color=THEME["card"], hover_color=THEME["sec_hover"], text_color=THEME["ink_soft"],
+                    text_color_disabled=THEME["sec_disabled_text"], border_color=THEME["sec_border"],
+                    border_width=1)
+        opts.update(kw)
+        btn = ctk.CTkButton(master, text=text, command=command, **opts)
+        btn._mpt_role = "secondary"
+        return btn
+
+    def make_primary_btn(master, text, bg, hover, command=None, **kw):
+        kw.setdefault("fg_color", bg)
+        kw.setdefault("hover_color", hover)
+        kw.setdefault("text_color", "#FFFFFF")
+        kw.setdefault("text_color_disabled", THEME["sec_disabled_text"])
+        kw.setdefault("border_color", bg)
+        btn = ctk.CTkButton(master, text=text, command=command, **kw)
+        btn._mpt_role = "primary"
+        return btn
+
+    def set_btn_enabled(btn, enabled):
+        """Disabled buttons get a legible muted style in the active theme, never pale text."""
+        if enabled:
+            if getattr(btn, "_mpt_role", None) == "primary":
+                btn.configure(state="normal", fg_color=THEME["pill"], hover_color=THEME["pill_hover"],
+                              text_color="#FFFFFF", border_color=THEME["pill"])
+            else:
+                btn.configure(state="normal", fg_color=THEME["card"],
+                              hover_color=THEME["sec_hover"], text_color=THEME["ink_soft"],
+                              border_color=THEME["sec_border"])
+        else:
+            btn.configure(state="disabled", fg_color=THEME["sec_disabled_bg"],
+                          text_color=THEME["sec_disabled_text"])
+
+    def apply_theme_to(win):
+        """Walk a widget tree and re-color every role-tagged widget in the active
+        THEME. Widgets using CTk (light_hex, dark_hex) theme tuples (entries,
+        dropdowns, default labels, scrollbars) update by themselves via
+        ctk.set_appearance_mode(); everything with an explicit hex gets re-set here."""
+        def walk(w):
+            role = getattr(w, "_mpt_role", None)
+            if isinstance(w, (ctk.CTkFrame, ctk.CTkScrollableFrame)):
+                if role == "card":
+                    w.configure(fg_color=THEME["card"], border_color=THEME["border"])
+                elif role == "track":
+                    w.configure(fg_color=THEME["track"])
+                elif role == "sub":
+                    w.configure(fg_color=THEME["sub"])
+                elif role == "pagebg":
+                    w.configure(fg_color=THEME["page"])
+                elif role == "portrait":
+                    w.configure(fg_color=THEME["portrait_bg"])
+                # untagged frames keep their explicit color (banners stay #111827)
+            elif isinstance(w, ctk.CTkLabel):
+                if role == "ink":
+                    w.configure(text_color=THEME["ink"])
+                elif role == "muted":
+                    w.configure(text_color=THEME["muted"])
+                elif role == "soft":
+                    w.configure(text_color=THEME["ink_soft"])
+            elif isinstance(w, ctk.CTkButton):
+                if role == "primary":
+                    w.configure(fg_color=THEME["pill"], hover_color=THEME["pill_hover"],
+                                text_color="#FFFFFF", border_color=THEME["pill"])
+                elif role == "secondary":
+                    if str(w.cget("state")) == "disabled":
+                        w.configure(fg_color=THEME["sec_disabled_bg"],
+                                    text_color=THEME["sec_disabled_text"])
+                    else:
+                        w.configure(fg_color=THEME["card"], hover_color=THEME["sec_hover"],
+                                    text_color=THEME["ink_soft"], border_color=THEME["sec_border"])
+            elif isinstance(w, ctk.CTkCheckBox):
+                w.configure(fg_color=THEME["pill"], hover_color=THEME["pill_hover"])
+            elif isinstance(w, ctk.CTkSwitch):
+                w.configure(progress_color=THEME["pill"])
+            for c in w.winfo_children():
+                walk(c)
+        walk(win)
+
+    def scale_ctk_fonts(w, base_px=12, small_px=11, small=()):
+        """Explicit CTk font sizes (CTk 6 sizes are pixels): 12px for standard
+        labels/entries/dropdowns/buttons, 11px for secondary/filter controls."""
+        targets = (ctk.CTkButton, ctk.CTkLabel, ctk.CTkEntry, ctk.CTkComboBox,
+                   ctk.CTkTextbox, ctk.CTkTabview)
+        f = ctk.CTkFont(size=base_px)
+        fs = ctk.CTkFont(size=small_px)
+        small_ids = {id(x) for x in small}
+        for child in w.winfo_children():
+            if isinstance(child, targets):
+                try:
+                    child.configure(font=fs if id(child) in small_ids else f)
+                except Exception:
+                    pass
+            scale_ctk_fonts(child, base_px, small_px, small)
+
+    class RecordTable(ctk.CTkFrame):
+        """Custom scrollable table: 14pt cells, ~40px rows, striping, gridlines,
+        columns stretch proportionally, text wraps instead of being cut off."""
+        COLS = [("date", "Date", 0.09), ("victim", "Journalist", 0.20),
+                ("outlet", "Outlet", 0.14), ("type", "Attack", 0.17),
+                ("state", "State", 0.16), ("status", "Status", 0.12),
+                ("source", "Source", 0.12)]
+        # 9pt Segoe UI base font (Tk needs integer pt; scales with system DPI
+        # via SetProcessDpiAwareness at the top of this file)
+        CELL_FONT = ("Segoe UI", 9)
+        HEAD_FONT = ("Segoe UI", 9, "bold")
+        ROW_HEIGHT = 38  # px per row (font line + vertical padding)
+
+        def __init__(self, master, on_double=None, on_select=None, on_header=None, on_victim=None):
+            super().__init__(master, fg_color=THEME["card"], corner_radius=10,
+                             border_width=1, border_color=THEME["border"])
+            # theme colors resolved per-instance so a live theme switch can re-apply them
+            self.BG_HEAD = THEME["card"]
+            self.BG_ODD = THEME["card"]
+            self.BG_EVEN = THEME["sub"]
+            self.BG_SEL = THEME["row_sel"]
+            self.GRID = THEME["grid"]
+            self.STATUS_PILL = dict(THEME["status_pills"])
+            self.on_double = on_double
+            self.on_select = on_select
+            self.on_header = on_header
+            self.on_victim = on_victim
+            self.selected = None
+            self.rows = {}  # id -> (row_frame, [(cell, label)], separator, base_bg)
+            self._cell_labels = [[] for _ in self.COLS]
+            # Fixed Date column width (135px at 96 DPI, scaled up on high-DPI screens)
+            # so dates like 2023-03-15 never wrap.
+            dpi = self.winfo_toplevel().winfo_fpixels("1i")
+            self.date_w = max(135, round(135 * dpi / 96.0))
+            self.head_lbls = {}
+            # exact pixel width per column; header and rows share these so they align
+            self.col_px = {}
+            for key, title, frac in self.COLS:
+                self.col_px[key] = self.date_w if key == "date" else max(50, int(frac * 800))
+
+            self.header = tk.Frame(self, bg=self.BG_HEAD)
+            self.header.pack(fill="x", padx=(0, 16))
+            for i, (key, title, frac) in enumerate(self.COLS):
+                lbl = tk.Label(self.header, text=title, font=self.HEAD_FONT,
+                               bg=self.BG_HEAD, fg=THEME["ink"], anchor="w", padx=10, pady=7,
+                               cursor="hand2")
+                lbl.grid(row=0, column=i, sticky="ew")
+                self.header.grid_columnconfigure(i, weight=0, minsize=self.col_px[key])
+                lbl.bind("<Button-1>", lambda e, k=key: self.on_header(k) if self.on_header else None)
+                self.head_lbls[key] = lbl
+            self.head_line = tk.Frame(self.header, bg=THEME["spine"], height=1)
+            self.head_line.grid(row=1, column=0, columnspan=len(self.COLS), sticky="ew")
+
+            self.body = tk.Frame(self, bg=THEME["card"])
+            self.body.pack(fill="both", expand=True)
+            self.canvas = tk.Canvas(self.body, bg=THEME["card"], highlightthickness=0)
+            self.vsb = ttk.Scrollbar(self.body, orient="vertical", command=self.canvas.yview)
+            self.vsb.pack(side="right", fill="y")
+            self.canvas.pack(side="left", fill="both", expand=True)
+            self.canvas.configure(yscrollcommand=self.vsb.set)
+            self.inner = tk.Frame(self.canvas, bg=THEME["card"])
+            self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+            self.inner.bind("<Configure>",
+                            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+            self.canvas.bind("<Configure>", self._on_canvas_resize)
+            for w in (self.canvas, self.inner):
+                w.bind("<MouseWheel>", self._wheel)
+
+        def set_sort_indicator(self, key, asc):
+            titles = {c[0]: c[1] for c in self.COLS}
+            for k, lbl in self.head_lbls.items():
+                if k == key:
+                    lbl.configure(text=titles[k] + (" ▲" if asc else " ▼"))
+                else:
+                    lbl.configure(text=titles[k])
+
+        def _wheel(self, e):
+            self.canvas.yview_scroll(int(-e.delta / 120), "units")
+
+        def _on_canvas_resize(self, event=None):
+            w = self.canvas.winfo_width()
+            if w <= 1:
+                return
+            self.canvas.itemconfigure(self.win, width=w)
+            # exact pixel columns: fixed Date + remaining width split by fractions
+            rest = w - self.date_w
+            fr = [f for k, t, f in self.COLS if k != "date"]
+            scale = rest / sum(fr) if fr else 1
+            px = {}
+            for key, title, frac in self.COLS:
+                px[key] = self.date_w if key == "date" else max(50, int(frac * scale))
+            px[self.COLS[-1][0]] += w - sum(px.values())  # absorb rounding remainder
+            self.col_px = px
+            for i, (key, title, frac) in enumerate(self.COLS):
+                self.header.grid_columnconfigure(i, weight=0, minsize=px[key])
+                self.head_lbls[key].configure(wraplength=0 if key == "date" else max(40, px[key] - 20))
+                for lbl in self._cell_labels[i]:
+                    # date never wraps; other columns wrap instead of clipping
+                    lbl.configure(wraplength=0 if key == "date" else max(40, px[key] - 20))
+            for rid, (row, cells, sep, base) in self.rows.items():
+                for i, (key, title, frac) in enumerate(self.COLS):
+                    row.grid_columnconfigure(i, weight=0, minsize=px[key])
+
+        def clear(self):
+            for child in self.inner.winfo_children():
+                child.destroy()
+            self.rows.clear()
+            self._cell_labels = [[] for _ in self.COLS]
+            self.selected = None
+
+        def add_row(self, rec):
+            rid = rec["id"]
+            base = self.BG_ODD if len(self.rows) % 2 else self.BG_EVEN
+            row = tk.Frame(self.inner, bg=base)
+            vals = {
+                "date": rec["date"], "victim": rec["victim"], "outlet": rec["outlet"] or "—",
+                "type": rec["type"],
+                "state": rec["state"] + ((" - " + rec["municipality"]) if rec["municipality"] else ""),
+                "status": rec["status"],
+                "source": "link" if rec["source"] else "",
+            }
+            cells = []
+            for i, (key, title, frac) in enumerate(self.COLS):
+                cell = tk.Frame(row, bg=base)
+                cell.grid(row=0, column=i, sticky="nsew")
+                row.grid_columnconfigure(i, weight=0, minsize=self.col_px[key])
+                fg, font = INK_SOFT, self.CELL_FONT
+                if key == "victim":
+                    font = ("Segoe UI", 9, "bold")
+                    if rec["type"] == "Killing":
+                        fg = ACCENT
+                if key == "status":
+                    # soft rounded color-coded pill badge instead of plain text
+                    pbg, pfg = self.STATUS_PILL.get(rec["status"], (TRACK_BG, TRACK_TEXT))
+                    pill = tk.Frame(cell, bg=pbg)
+                    lbl = tk.Label(pill, text=vals[key], font=("Segoe UI", 8, "bold"),
+                                   fg=pfg, bg=pbg, anchor="w", padx=8, pady=2)
+                    lbl.pack()
+                    pill.pack(anchor="w", padx=(8, 0), pady=7)
+                    widgets = (cell, lbl, pill)
+                else:
+                    lbl = tk.Label(cell, text=vals[key], font=font, fg=fg, bg=base,
+                                   anchor="w", justify="left", padx=10, pady=7)
+                    lbl.pack(fill="both", expand=True)
+                    widgets = (cell, lbl)
+                for w in widgets:
+                    w.bind("<Button-1>", lambda e, r=rid: self.select(r))
+                    w.bind("<MouseWheel>", self._wheel)
+                if self.on_double:
+                    for w in widgets:
+                        w.bind("<Double-Button-1>", lambda e, r=rid: self.on_double(r))
+                if key == "victim" and self.on_victim:
+                    lbl.configure(cursor="hand2")
+
+                    def _open(e, r=rec):
+                        self.select(r["id"])
+                        self.on_victim(r["victim"])
+                    lbl.bind("<Button-1>", _open)
+                self._cell_labels[i].append(lbl)
+                cells.append((cell, lbl))
+            sep = tk.Frame(self.inner, bg=self.GRID, height=1)
+            sep.pack(fill="x")
+            sep.bind("<MouseWheel>", self._wheel)
+            row.pack(fill="x")
+            self.rows[rid] = (row, cells, sep, base)
+
+        def select(self, rid):
+            self.selected = rid
+            for r, (row, cells, sep, base) in self.rows.items():
+                bg = self.BG_SEL if r == rid else base
+                row.configure(bg=bg)
+                for cell, lbl in cells:
+                    cell.configure(bg=bg)
+                    if lbl.master is cell:   # status pills keep their badge colors
+                        lbl.configure(bg=bg)
+            if self.on_select:
+                self.on_select(rid)
+
+        def selected_id(self):
+            return self.selected
+
+        def apply_theme(self):
+            """Re-color the whole table in place after a live theme switch."""
+            self.BG_HEAD = THEME["card"]
+            self.BG_ODD = THEME["card"]
+            self.BG_EVEN = THEME["sub"]
+            self.BG_SEL = THEME["row_sel"]
+            self.GRID = THEME["grid"]
+            self.STATUS_PILL = dict(THEME["status_pills"])
+            self.configure(fg_color=THEME["card"], border_color=THEME["border"])
+            self.header.configure(bg=self.BG_HEAD)
+            self.head_line.configure(bg=THEME["spine"])
+            for lbl in self.head_lbls.values():
+                lbl.configure(bg=self.BG_HEAD, fg=THEME["ink"])
+            self.body.configure(bg=THEME["card"])
+            self.canvas.configure(bg=THEME["card"])
+            self.inner.configure(bg=THEME["card"])
+            # existing rows/separators recolored by refresh_table() right after this
+
+    class PillTabs(ctk.CTkFrame):
+        """Borderless pill-button tab group. Replaces CTkTabview/CTkSegmentedButton,
+        which leaves a 1px L-shaped canvas outline at the bottom/right edges under
+        0.85 DPI scaling. Active tab: #881337 with white text; inactive: transparent
+        with #475569 text, all inside a #E2E8F0 rounded track (border_width=0)."""
+
+        def __init__(self, master, command=None, **kw):
+            super().__init__(master, fg_color="transparent", **kw)
+            self.command = command
+            self.current = None
+            self._btns = {}
+            self._pages = {}
+            self.bar = ctk.CTkFrame(self, fg_color=THEME["track"], corner_radius=8, border_width=0)
+            self.bar._mpt_role = "track"
+            self.bar.pack(anchor="center", pady=(0, 6))
+            self.body = ctk.CTkFrame(self, fg_color="transparent")
+            self.body.pack(fill="both", expand=True)
+
+        def add(self, name):
+            btn = ctk.CTkButton(self.bar, text=name, border_width=0, corner_radius=6,
+                                width=120, height=26, command=lambda n=name: self.set(n))
+            btn.pack(side="left", padx=2, pady=2)
+            page = ctk.CTkFrame(self.body, fg_color="transparent")
+            self._btns[name] = btn
+            self._pages[name] = page
+            if self.current is None:
+                self.set(name)
+            else:
+                page.pack_forget()
+                self._style()
+            return page
+
+        def set(self, name):
+            if name not in self._pages:
+                return
+            self.current = name
+            for n, page in self._pages.items():
+                if n == name:
+                    page.pack(fill="both", expand=True)
+                else:
+                    page.pack_forget()
+            self._style()
+            if self.command:
+                self.command()
+
+        def get(self):
+            return self.current
+
+        def _style(self):
+            for n, btn in self._btns.items():
+                if n == self.current:
+                    btn.configure(fg_color=THEME["pill"], hover_color=THEME["pill_hover"], text_color="#FFFFFF")
+                else:
+                    btn.configure(fg_color="transparent", hover_color=THEME["border"], text_color=THEME["track_text"])
+
+        def apply_theme(self):
+            self.bar.configure(fg_color=THEME["track"])
+            self._style()
+
+    ROLES = ["Reporter", "Editor", "Founder", "Owner", "Photojournalist", "Columnist",
+             "Freelancer", "Other"]
+    BEATS = ["Crime / Nota Roja", "Politics", "Corruption", "Human Rights", "Local News",
+             "Courts", "Economy", "Other"]
+
+    def make_placeholder_portrait():
+        from PIL import Image, ImageDraw
+        from customtkinter import CTkImage
+        img = Image.new("RGB", (160, 190), THEME["portrait_bg"])
+        d = ImageDraw.Draw(img)
+        d.ellipse((55, 25, 105, 75), fill=THEME["portrait_fill"])     # head
+        d.ellipse((30, 85, 130, 190), fill=THEME["portrait_fill"])    # shoulders
+        return CTkImage(light_image=img, size=(160, 190))
+
+    class CaseFileWindow(ctk.CTkToplevel):
+        """Modern investigative dossier: dark header banner with status pills,
+        portrait+documentation card beside a compact profile card, timeline card,
+        articles card, sticky action bar."""
+
+        def __init__(self, app, jid):
+            super().__init__(app)
+            self.app = app
+            self.con = app.con
+            self.jid = jid
+            self.j = get_journalist(self.con, jid)
+            self.configure(fg_color=PAGE_BG)
+            apply_icon(self)
+            self.title("Case File — " + (self.j["name"] or ""))
+            self.geometry("960x820")
+            self.minsize(800, 600)
+            # no .resizable()/.transient() here - see open_case_file_by_name note
+
+            # ---- top header banner ----
+            banner = ctk.CTkFrame(self, fg_color="#111827", corner_radius=0, height=64)
+            banner.pack(side="top", fill="x")
+            banner.pack_propagate(False)
+            head_txt = ctk.CTkFrame(banner, fg_color="transparent")
+            head_txt.pack(side="left", padx=16)
+            self.banner_name = ctk.CTkLabel(head_txt, text=self.j["name"] or "Journalist",
+                                            text_color="#FFFFFF", anchor="w",
+                                            font=ctk.CTkFont(size=16, weight="bold"))
+            self.banner_name.pack(anchor="w")
+            self.banner_sub = ctk.CTkLabel(head_txt, text="", text_color="#9CA3AF", anchor="w")
+            self.banner_sub.pack(anchor="w")
+            self.pills_wrap = ctk.CTkFrame(banner, fg_color="transparent")
+            self.pills_wrap.pack(side="right", padx=16)
+            self._refresh_banner()
+
+            # ---- sticky bottom action bar ----
+            bar = ctk.CTkFrame(self, fg_color=THEME["card"], corner_radius=0, height=52)
+            bar._mpt_role = "card"
+            bar.pack(side="bottom", fill="x")
+            bar.pack_propagate(False)
+            make_primary_btn(bar, "Save Profile", PRIMARY_CRIMSON, PRIMARY_CRIMSON_HOVER,
+                             height=30, command=self.save_profile).pack(side="left", padx=(12, 6), pady=10)
+            make_primary_btn(bar, "Save Case File as PDF...", PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
+                             height=30, command=self.save_pdf).pack(side="left", padx=6, pady=10)
+            make_secondary_btn(bar, "Print Case File", height=30, command=self.print_pdf).pack(side="left", padx=6, pady=10)
+            make_secondary_btn(bar, "Close", height=30, command=self.destroy).pack(side="right", padx=12, pady=10)
+
+            # ---- scrollable body ----
+            scroll = ctk.CTkScrollableFrame(self, fg_color=THEME["page"])
+            scroll._mpt_role = "pagebg"
+            scroll.pack(side="top", fill="both", expand=True, padx=12, pady=12)
+            self._build_upper(scroll)
+            self._build_timeline_card(scroll)
+            self._build_articles_card(scroll)
+            self.load_photo()
+
+        def _card(self, parent):
+            c = ctk.CTkFrame(parent, fg_color=THEME["card"], corner_radius=10,
+                             border_width=1, border_color=THEME["border"])
+            c._mpt_role = "card"
+            return c
+
+        def _pill(self, parent, text):
+            val = text.split(": ", 1)[-1]
+            colors = dict(THEME["doc_pills"])
+            bg, fg = colors.get(val, (THEME["border"], THEME["track_text"]))
+            p = ctk.CTkFrame(parent, fg_color=bg, corner_radius=999, height=24)
+            ctk.CTkLabel(p, text=text, text_color=fg,
+                         font=ctk.CTkFont(size=10, weight="bold")).pack(padx=10, pady=2)
+            return p
+
+        def _refresh_banner(self):
+            sub = " · ".join(x for x in [self.j.get("outlet"), self.j.get("role_title")] if x) \
+                or "No outlet / role set"
+            self.banner_sub.configure(text=sub)
+            for w in self.pills_wrap.winfo_children():
+                w.destroy()
+            self._pill(self.pills_wrap, "CPJ: " + (self.j.get("cpj_documented") or "No")).pack(side="left", padx=4)
+            self._pill(self.pills_wrap, "CARTA: " + (self.j.get("carta_entry") or "No")).pack(side="left", padx=4)
+
+        # ----- upper: portrait card + profile card -----
+        def _build_upper(self, parent):
+            upper = ctk.CTkFrame(parent, fg_color="transparent")
+            upper.pack(fill="x", pady=(0, 10))
+            left = self._card(upper)
+            left.pack(side="left", fill="y", padx=(0, 8))
+            ctk.CTkLabel(left, text="Portrait & Documentation",
+                         font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
+            self.portrait_box = ctk.CTkFrame(left, width=160, height=190, fg_color=THEME["portrait_bg"], corner_radius=8)
+            self.portrait_box._mpt_role = "portrait"
+            self.portrait_box.pack(padx=12, pady=4)
+            self.portrait_box.pack_propagate(False)
+            self.photo_lbl = ctk.CTkLabel(self.portrait_box, text="")
+            self.photo_lbl.place(relx=0.5, rely=0.5, anchor="center")
+            self._ph_img = make_placeholder_portrait()
+            make_secondary_btn(left, "Upload / Change Photo...", height=28,
+                               command=self.upload_photo).pack(padx=12, pady=6)
+            self.pf = {}
+            for label, key, kind, values in [
+                    ("Documented by CPJ", "cpj_documented", "combo", ["No", "Yes", "In Progress"]),
+                    ("CARTA entry", "carta_entry", "combo", ["No", "Yes"]),
+                    ("CARTA ID", "carta_id", "entry", "")]:
+                ctk.CTkLabel(left, text=label, anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
+                if kind == "combo":
+                    w = ctk.CTkComboBox(left, values=values, width=180)
+                    w.set(self.j.get(key) or values[0])
+                else:
+                    w = ctk.CTkEntry(left, width=180)
+                    w.insert(0, self.j.get(key) or "")
+                w.pack(anchor="w", padx=12, pady=(0, 4))
+                self.pf[key] = w
+
+            right = self._card(upper)
+            right.pack(side="left", fill="both", expand=True)
+            ctk.CTkLabel(right, text="Journalist Profile",
+                         font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
+            grid = ctk.CTkFrame(right, fg_color="transparent")
+            grid.pack(fill="x", padx=12)
+            specs = [("Name", "name", "entry", ""), ("Age / Birth Year", "age", "entry", ""),
+                     ("City", "city", "entry", ""), ("State", "state", "combo", STATES),
+                     ("Outlet", "outlet", "entry", ""), ("Role", "role_title", "combo", ROLES),
+                     ("Beat", "beat", "combo", BEATS)]
+            for i, (label, key, kind, values) in enumerate(specs):
+                r, c = divmod(i, 2)
+                ctk.CTkLabel(grid, text=label, anchor="w").grid(row=r, column=2 * c, sticky="w", padx=(0, 4), pady=3)
+                if kind == "combo":
+                    w = ctk.CTkComboBox(grid, values=values, width=200)
+                    w.set(self.j.get(key) or (values[0] if values else ""))
+                else:
+                    w = ctk.CTkEntry(grid, width=200)
+                    w.insert(0, self.j.get(key) or "")
+                w.grid(row=r, column=2 * c + 1, sticky="w", padx=(0, 10), pady=3)
+                self.pf[key] = w
+            grid.grid_columnconfigure(1, weight=1)   # stretch smoothly when maximized
+            grid.grid_columnconfigure(3, weight=1)
+            ctk.CTkLabel(right, text="Short Bio", anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
+            self.pf["bio"] = ctk.CTkTextbox(right, height=80)
+            self.pf["bio"].pack(fill="x", padx=12, pady=(0, 10))
+            self.pf["bio"].insert("1.0", self.j.get("bio") or "")
+
+        def load_photo(self):
+            fn = self.j.get("photo_filename")
+            if fn:
+                p = os.path.join(photos_dir(), fn)
+                if os.path.exists(p):
+                    from PIL import Image
+                    from customtkinter import CTkImage
+                    img = Image.open(p)
+                    self._photo_img = CTkImage(light_image=img, size=(160, 190))
+                    self.photo_lbl.configure(image=self._photo_img, text="")
+                    return
+            self.photo_lbl.configure(image=self._ph_img, text="")
+
+        def upload_photo(self):
+            path = filedialog.askopenfilename(parent=self, filetypes=[("Images", "*.jpg *.jpeg *.png")])
+            if not path:
+                return
+            try:
+                fn = save_portrait(path, self.jid)
+            except Exception as exc:
+                messagebox.showerror("Photo upload failed", str(exc))
+                return
+            self.j["photo_filename"] = fn
+            upsert_journalist(self.con, self.j)
+            self.load_photo()
+
+        def save_profile(self):
+            for key, w in self.pf.items():
+                if isinstance(w, ctk.CTkTextbox):
+                    self.j[key] = w.get("1.0", "end").strip()
+                elif isinstance(w, ctk.CTkComboBox):
+                    self.j[key] = w.get()
+                else:
+                    self.j[key] = w.get().strip()
+            upsert_journalist(self.con, self.j)
+            self.title("Case File — " + (self.j["name"] or ""))
+            self.banner_name.configure(text=self.j["name"] or "Journalist")
+            self._refresh_banner()
+            messagebox.showinfo("Profile saved", "Journalist profile saved.")
+
+        # ----- incident timeline card -----
+        def _build_timeline_card(self, parent):
+            card = self._card(parent)
+            card.pack(fill="x", pady=(0, 10))
+            ctk.CTkLabel(card, text="Incident Timeline (chronological)",
+                         font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
+            self.tl_inner = ctk.CTkFrame(card, fg_color="transparent")
+            self.tl_inner.pack(fill="x", padx=12, pady=(0, 10))
+            self.tl_inner.bind("<Configure>", self._on_tl_resize)
+            self.render_timeline()
+
+        def _on_tl_resize(self, e=None):
+            # re-wrap timeline text when the window is maximized
+            w = max(300, self.tl_inner.winfo_width() - 70)
+
+            def fix(parent):
+                for c in parent.winfo_children():
+                    if isinstance(c, ctk.CTkLabel):
+                        try:
+                            c.configure(wraplength=w)
+                        except Exception:
+                            pass
+                    fix(c)
+            fix(self.tl_inner)
+
+        def render_timeline(self):
+            for w in self.tl_inner.winfo_children():
+                w.destroy()
+            incs = incidents_for_journalist(self.con, self.j["name"])
+            if not incs:
+                ctk.CTkLabel(self.tl_inner, text="No incidents recorded for this journalist yet.",
+                             anchor="w").pack(anchor="w", pady=4)
+            for r in incs:
+                sub = ctk.CTkFrame(self.tl_inner, fg_color=THEME["sub"], corner_radius=8)
+                sub._mpt_role = "sub"
+                sub.pack(fill="x", pady=4)
+                killing = r["type"] == "Killing"
+                bbg, bfg = THEME["badge_kill"] if killing else THEME["badge_warn"]
+                accent = ctk.CTkFrame(sub, width=6, corner_radius=3,
+                                      fg_color="#991B1B" if killing else "#F59E0B")
+                accent.pack(side="left", fill="y", padx=(4, 0), pady=4)
+                body = ctk.CTkFrame(sub, fg_color="transparent")
+                body.pack(side="left", fill="x", expand=True, padx=8, pady=4)
+                hrow = ctk.CTkFrame(body, fg_color="transparent")
+                hrow.pack(fill="x")
+                ctk.CTkLabel(hrow, text=r["date"],
+                             font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
+                badge = ctk.CTkFrame(hrow, fg_color=bbg, corner_radius=999)
+                ctk.CTkLabel(badge, text=r["type"],
+                             text_color=bfg,
+                             font=ctk.CTkFont(size=9, weight="bold")).pack(padx=8, pady=1)
+                badge.pack(side="left", padx=8)
+                meta = (f"{r['municipality'] or '—'}, {r['state']}  ·  Perpetrator: {r['perpetrator'] or '—'}"
+                        + (f" ({r['perpetratorDetail']})" if r["perpetratorDetail"] else "")
+                        + f"  ·  Status: {r['status']}  ·  CPJ: {r['cpj_documented'] or 'Pending'}"
+                        + (f"  ·  CARTA: {r['carta_id']}" if r["carta_id"] else ""))
+                ctk.CTkLabel(body, text=meta, anchor="w", wraplength=700).pack(anchor="w", pady=(2, 0))
+                if r["notes"]:
+                    ctk.CTkLabel(body, text=r["notes"], anchor="w", wraplength=700,
+                                 justify="left").pack(anchor="w", pady=(2, 0))
+                if r["source"]:
+                    l = tk.Label(body, text=r["source"], fg=BURGUNDY, cursor="hand2", anchor="w",
+                                 font=("Segoe UI", 9, "underline"))
+                    l.pack(anchor="w", pady=(2, 0))
+                    l.bind("<Button-1>", lambda e, u=r["source"]: webbrowser.open(u))
+
+        # ----- articles card -----
+        def _build_articles_card(self, parent):
+            card = self._card(parent)
+            card.pack(fill="x", pady=(0, 10))
+            ctk.CTkLabel(card, text="Relevant Articles",
+                         font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=(0, 6))
+            self.article_url = ctk.CTkEntry(row, placeholder_text="Paste news article URL...", width=520)
+            self.article_url.pack(side="left", padx=(0, 6))
+            self.add_btn = make_primary_btn(row, "Add Article", PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
+                                            height=28, command=self.add_article_clicked)
+            self.add_btn.pack(side="left")
+            self.art_inner = ctk.CTkFrame(card, fg_color="transparent")
+            self.art_inner.pack(fill="x", padx=12, pady=(0, 10))
+            self.render_articles()
+
+        def render_articles(self):
+            for w in self.art_inner.winfo_children():
+                w.destroy()
+            arts = list_articles(self.con, self.jid)
+            if not arts:
+                ctk.CTkLabel(self.art_inner, text="No articles linked yet.", anchor="w").pack(anchor="w", pady=4)
+            for a in arts:
+                row = ctk.CTkFrame(self.art_inner, fg_color=THEME["sub"], corner_radius=8)
+                row._mpt_role = "sub"
+                row.pack(fill="x", pady=3)
+                tag = ctk.CTkLabel(row, text=f"[{a['outlet_name'] or '—'}]", anchor="w",
+                                   font=ctk.CTkFont(size=10, weight="bold"), text_color=THEME["ink_soft"])
+                tag._mpt_role = "soft"
+                tag.pack(side="left", padx=(8, 4), pady=6)
+                link = tk.Label(row, text=a["article_title"] or a["url"], fg=BURGUNDY,
+                                cursor="hand2", anchor="w", font=("Segoe UI", 10, "underline"),
+                                wraplength=600, justify="left")
+                link.pack(side="left", fill="x", expand=True, pady=6)
+                link.bind("<Button-1>", lambda e, u=a["url"]: webbrowser.open(u))
+                make_secondary_btn(row, "Edit", width=56, height=26,
+                                   command=lambda aid=a["id"]: self.edit_article(aid)).pack(side="right", padx=4, pady=4)
+                make_secondary_btn(row, "Delete", width=60, height=26,
+                                   command=lambda aid=a["id"]: self.delete_article(aid)).pack(side="right", padx=(4, 8), pady=4)
+
+        def add_article_clicked(self):
+            url = self.article_url.get().strip()
+            if not url:
+                return
+            if not url.startswith("http"):
+                url = "https://" + url
+            self.add_btn.configure(state="disabled", text="Fetching...")
+
+            def work():
+                try:
+                    outlet, title = fetch_article_metadata(url)
+                    err = None
+                except Exception as exc:
+                    outlet, title, err = "", "", str(exc)
+
+                def done():
+                    add_article(self.con, self.jid, url, outlet, title)
+                    self.add_btn.configure(state="normal", text="Add Article")
+                    self.article_url.delete(0, "end")
+                    self.render_articles()
+                    if err:
+                        messagebox.showwarning("Metadata fetch failed",
+                                               "Saved the link without metadata (site may block scraping).\n" + err)
+                self.after(0, done)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def edit_article(self, aid):
+            arts = {a["id"]: a for a in list_articles(self.con, self.jid)}
+            a = arts.get(aid)
+            if not a:
+                return
+            d1 = ctk.CTkInputDialog(text="Article headline:", title="Edit article",
+                                    initialvalue=a["article_title"] or "")
+            title = d1.get_input()
+            if title is None:
+                return
+            d2 = ctk.CTkInputDialog(text="Outlet / site name:", title="Edit article",
+                                    initialvalue=a["outlet_name"] or "")
+            outlet = d2.get_input()
+            if outlet is None:
+                outlet = a["outlet_name"]
+            update_article(self.con, aid, a["url"], outlet or "", title or "")
+            self.render_articles()
+
+        def delete_article(self, aid):
+            if messagebox.askyesno("Delete article", "Remove this linked article?"):
+                delete_article(self.con, aid)
+                self.render_articles()
+
+        # ----- PDF export / print -----
+        def _dossier_data(self):
+            return (self.j, incidents_for_journalist(self.con, self.j["name"]),
+                    list_articles(self.con, self.jid))
+
+        def save_pdf(self):
+            path = filedialog.asksaveasfilename(
+                parent=self, defaultextension=".pdf",
+                initialfile="case-file-" + (self.j["name"] or "journalist").lower().replace(" ", "-") + ".pdf",
+                filetypes=[("PDF", "*.pdf")])
+            if not path:
+                return
+            build_case_pdf(path, *self._dossier_data())
+            messagebox.showinfo("PDF saved", "Case file saved to:\n" + path)
+
+        def print_pdf(self):
+            tmp = os.path.join(tempfile.gettempdir(), "case-file-print.pdf")
+            build_case_pdf(tmp, *self._dossier_data())
+            os.startfile(tmp, "print")
+
+        def apply_theme(self):
+            """Live in-place re-theme of an open dossier window."""
+            self.configure(fg_color=THEME["page"])
+            apply_theme_to(self)
+            self._refresh_banner()      # status pills use THEME["doc_pills"]
+            self.render_timeline()      # sub-cards + badges use THEME live
+            self.render_articles()
+
+    class AboutWindow(ctk.CTkToplevel):
+        """Theme-aware About / Credits modal. Plain CTkToplevel on purpose:
+        never call .resizable()/.transient() here (CustomTkinter/Windows bug
+        where .resizable() stops the window from appearing) - it keeps the
+        native minimize/maximize/close buttons."""
+
+        def __init__(self, app):
+            super().__init__(app)
+            self.configure(fg_color=PAGE_BG)
+            apply_icon(self)
+            self.title("About / Credits")
+            self.geometry("580x460")
+            self.minsize(500, 400)
+
+            banner = ctk.CTkFrame(self, fg_color="#111827", corner_radius=0, height=56)
+            banner.pack(side="top", fill="x")
+            banner.pack_propagate(False)
+            ctk.CTkLabel(banner, text="About / Credits", text_color="#FFFFFF", anchor="w",
+                         font=ctk.CTkFont(size=15, weight="bold")).pack(anchor="w", padx=16, pady=(16, 0))
+
+            body = ctk.CTkScrollableFrame(self, fg_color=THEME["page"])
+            body._mpt_role = "pagebg"
+            body.pack(fill="both", expand=True, padx=14, pady=12)
+            card = ctk.CTkFrame(body, fg_color=THEME["card"], corner_radius=10,
+                                border_width=1, border_color=THEME["border"])
+            card._mpt_role = "card"
+            card.pack(fill="x")
+
+            def section(title, lines):
+                t = ctk.CTkLabel(card, text=title, text_color=THEME["ink"], anchor="w",
+                                 font=ctk.CTkFont(size=12, weight="bold"))
+                t._mpt_role = "ink"
+                t.pack(anchor="w", padx=14, pady=(12, 4))
+                for ln in lines:
+                    l = ctk.CTkLabel(card, text=ln, text_color=THEME["ink_soft"], anchor="w",
+                                     justify="left", wraplength=470, font=ctk.CTkFont(size=11))
+                    l._mpt_role = "soft"
+                    l.pack(anchor="w", padx=14, pady=(0, 2))
+
+            section("Application & data authorship", [
+                "Mexico Press Attacks Tracker — concept, database architecture, investigative",
+                "methodology, and compiled records © 2026 Jan-Albert Hootsen.",
+                "All rights reserved for underlying research data and case documentation."])
+            section("Development & AI attribution", [
+                "Built with AI coding assistance (Mistral Vibe & Gemini)."])
+            section("Open-source libraries", [
+                "Powered by Python, CustomTkinter (MIT), Matplotlib (PSF/BSD),",
+                "ReportLab (BSD), Pillow (HPND), and BeautifulSoup4 (MIT)."])
+            section("Privacy", [
+                "Local, private database. Data stays on this device in incidents.db —",
+                "nothing is sent anywhere."])
+
+            bar = ctk.CTkFrame(self, fg_color=CARD_BG, corner_radius=0, height=48)
+            bar._mpt_role = "card"
+            bar.pack(side="bottom", fill="x")
+            bar.pack_propagate(False)
+            make_secondary_btn(bar, "Close", height=28, command=self.destroy).pack(side="right", padx=12, pady=10)
+
+        def apply_theme(self):
+            self.configure(fg_color=THEME["page"])
+            apply_theme_to(self)
+
+    class App(ctk.CTk):
+        GROUP_BY = [("State", "state"), ("Attack type", "type"), ("Year", "year"),
+                    ("Perpetrator", "perpetrator"), ("Verification status", "status"),
+                    ("Media outlet", "outlet")]
+
+        def __init__(self):
+            super().__init__()
+            self.configure(fg_color=PAGE_BG)
+            apply_icon(self)
+            self.title("Mexico Press Attacks Tracker")
+            self.geometry("1280x860")
+            self.minsize(1000, 700)
+            self.con = connect()
+            self.editing_id = None
+            self.f = {}
+            self.sort_key = None   # None -> default: date descending
+            self.sort_asc = False
+            self.small = []        # secondary/filter controls -> 11px font
+            self.case_windows = {}  # journalist id -> open CaseFileWindow
+            self._build_header()
+            self._build_stats()
+            self._build_footer()
+            self.tabs = PillTabs(self)
+            self.tabs.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+            self.tab_records = self.tabs.add("Records")
+            self.tab_overview = self.tabs.add("Overview")
+            self._build_records_tab()
+            self._build_overview_tab()
+            self.tabs.command = self._on_main_tab   # lazy-build charts on first Overview visit
+            scale_ctk_fonts(self, base_px=12, small_px=11, small=self.small)
+            self.banner_title.configure(font=ctk.CTkFont(size=16, weight="bold"))
+            for num in self.stat_nums.values():
+                num.configure(font=ctk.CTkFont(size=16, weight="bold"))
+            self.form_title.configure(font=ctk.CTkFont(size=12, weight="bold"))
+            self.refresh()
+
+        def _apply_theme(self):
+            """Re-color the entire main window in place for the active THEME."""
+            self.configure(fg_color=THEME["page"])
+            apply_theme_to(self)                 # role-tagged CTk widgets
+            self.tabs.apply_theme()              # Records | Overview pill track
+            self.ov_tabs.apply_theme()           # 7 chart-tab pill track
+            self.table.apply_theme()             # table frame + header
+            self.refresh_table()                 # rebuild rows, pills, gridlines
+            self.update_selection_buttons()
+            # overview chart surfaces + live redraw of all 7 charts
+            ch = THEME["chart"]
+            for name, fig in self.figs.items():
+                fig.patch.set_facecolor(ch["fig"])
+                self.canvases[name].get_tk_widget().configure(bg=ch["fig"])
+                self.ov_toolbars[name].configure(bg=ch["fig"])
+            self.refresh_overview()
+            # open dossier / about windows follow live
+            for w in list(self.case_windows.values()):
+                if w.winfo_exists():
+                    w.apply_theme()
+            aw = getattr(self, "_about_win", None)
+            if aw is not None and aw.winfo_exists():
+                aw.apply_theme()
+
+        def toggle_theme(self):
+            """Instant in-place Dark/Light switch: persist the mode, flip CTk's
+            appearance mode (all tuple-based widgets update at once), then
+            re-color every explicitly-themed surface and redraw the charts.
+            No restart, no window destruction."""
+            nonlocal PAGE_BG, CARD_BG, CARD_BORDER, TRACK_BG, TRACK_TEXT, \
+                PRIMARY, PRIMARY_HOVER, INK, INK_SOFT, MUTED, ROW_ALT, ROW_SEL, \
+                GRID_LINE, ACCENT, CH
+            new_mode = "dark" if THEME_MODE[0] == "light" else "light"
+            THEME_MODE[0] = new_mode
+            THEME.clear()
+            THEME.update(THEMES[new_mode])
+            save_ui_mode(new_mode)
+            ctk.set_appearance_mode(new_mode)    # entries/dropdowns/labels tuples
+            # re-bind the build-time aliases to the new palette
+            PAGE_BG = THEME["page"]; CARD_BG = THEME["card"]; CARD_BORDER = THEME["border"]
+            TRACK_BG = THEME["track"]; TRACK_TEXT = THEME["track_text"]
+            PRIMARY = THEME["pill"]; PRIMARY_HOVER = THEME["pill_hover"]
+            INK = THEME["ink"]; INK_SOFT = THEME["ink_soft"]; MUTED = THEME["muted"]
+            ROW_ALT = THEME["sub"]; ROW_SEL = THEME["row_sel"]; GRID_LINE = THEME["grid"]
+            ACCENT = THEME["kill"]
+            CH = THEME["chart"]
+            self._apply_theme()
+
+        # ----- header -----
+        def _build_header(self):
+            bar = ctk.CTkFrame(self, fg_color="#111827", corner_radius=0)
+            bar.pack(fill="x")
+            # fading Mexican flag accent anchored to the right of the header bar.
+            # The pre-rendered PNG (coat of arms already composited + faded at build
+            # time) is copied once into a small disk cache next to ui_settings.json,
+            # so Pillow never re-renders the 4x-supersampled emblem at launch.
+            try:
+                from PIL import Image
+                from customtkinter import CTkImage
+                flag_src = asset_path("flag_header.png")
+                cache_dir = os.path.dirname(ui_settings_path())
+                flag_cache = os.path.join(cache_dir, "flag_header_cache.png")
+                if not os.path.exists(flag_cache):
+                    try:
+                        import shutil
+                        os.makedirs(cache_dir, exist_ok=True)
+                        shutil.copyfile(flag_src, flag_cache)
+                    except Exception:
+                        flag_cache = flag_src
+                flag_img = Image.open(flag_cache)
+                self._flag_ctk = CTkImage(light_image=flag_img, size=(520, 64))
+                flag_lbl = ctk.CTkLabel(bar, text="", image=self._flag_ctk, width=520, height=64)
+                flag_lbl.pack(side="right")
+            except Exception:
+                pass
+            # dark / light mode toggle on the right side of the header bar
+            self.theme_switch = ctk.CTkSwitch(bar, text="Dark mode", command=self.toggle_theme,
+                                              text_color="#E2E8F0", font=ctk.CTkFont(size=11),
+                                              progress_color=THEME["pill"])
+            if THEME_MODE[0] == "dark":
+                self.theme_switch.select()
+            self.theme_switch.pack(side="right", padx=(0, 14))
+            self.banner_title = ctk.CTkLabel(bar, text="Mexico Press Attacks Tracker", text_color="white",
+                                             anchor="w", font=ctk.CTkFont(size=14, weight="bold"))
+            self.banner_title.pack(anchor="w", padx=16, pady=(10, 0))
+            self.banner_sub = ctk.CTkLabel(bar, text="Local, private database of attacks against journalists in Mexico. "
+                                           "Data stays on this device in incidents.db - nothing is sent anywhere.",
+                                           text_color="#94A3B8", anchor="w", wraplength=1100)
+            self.banner_sub.pack(anchor="w", padx=16, pady=(0, 10))
+
+            def _wrap_sub(e=None):
+                # subtitle wraps within the text area (banner minus flag strip + switch) - never clipped
+                self.banner_sub.configure(wraplength=max(200, bar.winfo_width() - 32 - 520 - 140))
+            bar.bind("<Configure>", _wrap_sub)
+            _wrap_sub()
+
+        # ----- stats cards -----
+        def _build_stats(self):
+            wrap = ctk.CTkFrame(self, fg_color="transparent")
+            wrap.pack(fill="x", padx=12, pady=10)
+            self.stat_nums = {}
+            # key, caption, 3px top accent bar color
+            cards = [("total", "Total incidents", "#334155"), ("killings", "Killings", "#991B1B"),
+                     ("disappearances", "Disappearances", "#B45309"), ("recent12", "Last 12 months", "#334155"),
+                     ("confirmed", "Confirmed", "#15803D")]
+            for i, (key, caption, accent) in enumerate(cards):
+                card = ctk.CTkFrame(wrap, fg_color=THEME["card"], corner_radius=10,
+                                    border_width=1, border_color=THEME["border"])
+                card._mpt_role = "card"
+                card.grid(row=0, column=i, padx=6, sticky="ew")
+                wrap.grid_columnconfigure(i, weight=1)
+                ctk.CTkFrame(card, fg_color=accent, height=3, corner_radius=0).pack(fill="x")
+                num = ctk.CTkLabel(card, text="0", font=ctk.CTkFont(size=26, weight="bold"),
+                                   text_color=THEME["ink"])
+                num._mpt_role = "ink"
+                num.pack(pady=(8, 0))
+                cap = ctk.CTkLabel(card, text=caption, text_color=THEME["muted"],
+                                   font=ctk.CTkFont(size=11))
+                cap._mpt_role = "muted"
+                cap.pack(pady=(0, 10))
+                self.stat_nums[key] = num
+
+        # ----- footer attribution + About / Credits -----
+        def _build_footer(self):
+            foot = ctk.CTkFrame(self, fg_color="transparent")
+            foot.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
+            cr = ctk.CTkLabel(foot, text="© 2026 Jan-Albert Hootsen", text_color=THEME["muted"],
+                              font=ctk.CTkFont(size=10))
+            cr._mpt_role = "muted"
+            cr.pack(side="right", padx=(14, 8))   # breathing room between label and button
+            self.about_btn = make_secondary_btn(foot, "About / Credits", height=24,
+                                                font=ctk.CTkFont(size=10),
+                                                command=self.open_about)
+            self.about_btn.pack(side="right")
+
+        def open_about(self):
+            try:
+                existing = getattr(self, "_about_win", None)
+                if existing is not None and existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_force()
+                    return existing
+                # plain CTkToplevel (no .resizable()/.transient() - CTk bug);
+                # lift/focus scheduled so it opens reliably in front
+                win = AboutWindow(self)
+                self._about_win = win
+                win.deiconify()
+                win.update_idletasks()
+                win.after(150, lambda: (win.lift(), win.focus_force()))
+                return win
+            except Exception as exc:
+                messagebox.showerror("Could not open About / Credits", str(exc))
+                return None
+
+        # ----- records tab -----
+        def _build_records_tab(self):
+            tab = self.tab_records
+            tab.grid_columnconfigure(0, weight=0)
+            tab.grid_columnconfigure(1, weight=1)
+            tab.grid_rowconfigure(0, weight=1)
+
+            # form (left) - white editorial card
+            form_outer = ctk.CTkFrame(tab, width=310, fg_color=THEME["card"], corner_radius=10,
+                                      border_width=1, border_color=THEME["border"])
+            form_outer._mpt_role = "card"
+            form_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 10), pady=0)
+            form_outer.grid_propagate(False)
+            self.form_title = ctk.CTkLabel(form_outer, text="Add an incident",
+                                           font=ctk.CTkFont(size=15, weight="bold"))
+            self.form_title._mpt_role = "ink"
+            self.form_title.pack(anchor="w", padx=14, pady=(12, 8))
+            form = ctk.CTkScrollableFrame(form_outer, fg_color=THEME["card"])
+            form._mpt_role = "card"
+            form.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+
+            def field(key, label, widget):
+                l = ctk.CTkLabel(form, text=label, text_color=THEME["muted"], anchor="w", wraplength=230,
+                                 font=ctk.CTkFont(size=11, weight="bold"))
+                l._mpt_role = "muted"
+                l.pack(anchor="w", padx=6, pady=(8, 2))
+                widget.pack(fill="x", padx=6, pady=(0, 2))
+                self.f[key] = widget
+
+            e = lambda ph="": ctk.CTkEntry(form, placeholder_text=ph)
+            field("date", "Date (YYYY-MM-DD) *", e("2024-05-01"))
+            cbo_state = ctk.CTkComboBox(form, values=STATES)
+            cbo_state.set("")
+            field("state", "State *", cbo_state)
+            field("municipality", "Municipality / city", e("e.g. Veracruz, Tijuana, Chilpancingo"))
+            field("victim", "Journalist / media worker *", e("Full name"))
+            field("outlet", "Media outlet", e("e.g. Diario de Veracruz, freelance"))
+            field("role", "Role", e("e.g. reporter, photographer, editor, fixer"))
+            cbo_type = ctk.CTkComboBox(form, values=ATTACK_TYPES)
+            cbo_type.set("")
+            field("type", "Type of attack *", cbo_type)
+            cbo_perp = ctk.CTkComboBox(form, values=["(none)"] + PERPETRATORS)
+            cbo_perp.set("(none)")
+            field("perpetrator", "Alleged perpetrator", cbo_perp)
+            field("perpetratorDetail", "Perpetrator details", e("e.g. municipal police, Gulf Cartel, unknown"))
+            cbo_status = ctk.CTkComboBox(form, values=STATUSES)
+            cbo_status.set("Unconfirmed")
+            field("status", "Verification status", cbo_status)
+            cbo_cpj = ctk.CTkComboBox(form, values=["Pending", "Yes", "No"])
+            cbo_cpj.set("Pending")
+            field("cpj_documented", "CPJ documented (this incident)", cbo_cpj)
+            field("carta_id", "CARTA ID (this incident, optional)", e("e.g. CARTA-2024-001"))
+            field("source", "Source (news article URL)", e("https://..."))
+            nl = ctk.CTkLabel(form, text="Notes / description", text_color=THEME["muted"], anchor="w",
+                              wraplength=230, font=ctk.CTkFont(size=11, weight="bold"))
+            nl._mpt_role = "muted"
+            nl.pack(anchor="w", padx=6, pady=(8, 2))
+            self.f["notes"] = ctk.CTkTextbox(form, height=90)
+            self.f["notes"].pack(fill="x", padx=6, pady=(0, 2))
+
+            btnrow = ctk.CTkFrame(form_outer, fg_color="transparent")
+            btnrow.pack(fill="x", padx=10, pady=10)
+            self.save_btn = make_primary_btn(btnrow, "Save incident", PRIMARY_CRIMSON,
+                                             PRIMARY_CRIMSON_HOVER, command=self.on_save)
+            self.save_btn.pack(side="left")
+            self.cancel_btn = make_secondary_btn(btnrow, "Cancel edit", command=self.reset_form)
+            self.cancel_btn.pack(side="left", padx=8)
+            self.cancel_btn.pack_forget()
+
+            # right side: filters + table + buttons
+            right = ctk.CTkFrame(tab, fg_color="transparent")
+            right.grid(row=0, column=1, sticky="nsew")
+            right.grid_rowconfigure(1, weight=1)
+
+            filt = ctk.CTkFrame(right, fg_color="transparent")
+            filt.pack(fill="x", pady=(0, 8))
+            self.q = ctk.CTkEntry(filt, placeholder_text="Search name, outlet, place, notes...", width=220)
+            self.q.pack(side="left", padx=(0, 8))
+            self.q.bind("<KeyRelease>", lambda _e: self.refresh_table())
+            self.f_year = ctk.CTkComboBox(filt, values=["All years"], width=140, command=lambda _v: self.refresh_table())
+            self.f_year.set("All years")
+            self.f_year.pack(side="left", padx=(0, 8))
+            self.f_state = ctk.CTkComboBox(filt, values=["All states"] + STATES, width=150, command=lambda _v: self.refresh_table())
+            self.f_state.set("All states")
+            self.f_state.pack(side="left", padx=(0, 8))
+            self.f_type = ctk.CTkComboBox(filt, values=["All types"] + ATTACK_TYPES, width=200, command=lambda _v: self.refresh_table())
+            self.f_type.set("All types")
+            self.f_type.pack(side="left", padx=(0, 8))
+            clear_btn = make_secondary_btn(filt, "Clear", width=70, command=self.clear_filters)
+            clear_btn.pack(side="left")
+            self.small += [self.q, self.f_year, self.f_state, self.f_type, clear_btn]
+
+            self.table = RecordTable(right, on_double=self.edit_record_by_id,
+                                     on_select=lambda rid: self.update_selection_buttons(),
+                                     on_header=self.on_table_header,
+                                     on_victim=self.open_case_file_by_name)
+            self.table.pack(fill="both", expand=True)
+
+            self.empty_lbl = ctk.CTkLabel(right, text="No records yet - add one in the form or load samples.",
+                                          text_color=THEME["muted"])
+            self.empty_lbl._mpt_role = "muted"
+
+            btns = ctk.CTkFrame(right, fg_color="transparent")
+            btns.pack(fill="x", pady=8)
+            self.edit_btn = make_secondary_btn(btns, "Edit selected", height=30, command=self.edit_selected)
+            self.edit_btn.pack(side="left", padx=(0, 6))
+            self.del_btn = make_secondary_btn(btns, "Delete selected", height=30, command=self.delete_selected)
+            self.del_btn.pack(side="left", padx=(0, 6))
+            self.src_btn = make_secondary_btn(btns, "Open source link", height=30, command=self.open_source)
+            self.src_btn.pack(side="left", padx=(0, 6))
+            self.case_btn = make_secondary_btn(btns, "View Case File", height=30,
+                                               command=self.view_case_file_selected)
+            self.case_btn.pack(side="left", padx=(0, 6))
+            # burgundy reserved for the primary action only; utilities are clean white buttons
+            make_secondary_btn(btns, "Export JSON", height=30,
+                               command=self.export_json).pack(side="left", padx=(0, 6))
+            make_secondary_btn(btns, "Export CSV", height=30,
+                               command=self.export_csv).pack(side="left", padx=(0, 6))
+            make_secondary_btn(btns, "Import JSON...", height=30,
+                               command=self.import_json).pack(side="left", padx=(0, 6))
+            self.sample_btn = make_secondary_btn(btns, "Load 3 sample records",
+                                                 height=30, command=self.load_samples)
+            self.sample_btn.pack(side="right")
+
+        # ----- overview tab: interactive Matplotlib dashboard (7 views) -----
+        def _build_overview_tab(self):
+            tab = self.tab_overview
+            top = ctk.CTkFrame(tab, fg_color="transparent")
+            top.pack(fill="x", padx=10, pady=(10, 2))
+            row1 = ctk.CTkFrame(top, fg_color="transparent")
+            row1.pack(fill="x")
+            row2 = ctk.CTkFrame(top, fg_color="transparent")
+            row2.pack(fill="x", pady=(2, 0))
+            self.ov_filters = {}
+            specs = [("year", "Year", ["All years"]),
+                     ("type", "Attack type", ["All types"] + ATTACK_TYPES),
+                     ("perp", "Perpetrator", ["All perpetrators"] + PERPETRATORS),
+                     ("status", "Status", ["All statuses"] + STATUSES),
+                     ("state", "State", ["All states"] + STATES)]
+            for i, (key, label, values) in enumerate(specs):
+                w = 185 if key == "perp" else 165   # wide enough that "All perpetrators" never clips
+                lbl = ctk.CTkLabel(row1, text=label, anchor="w")
+                lbl._mpt_role = "muted"
+                lbl.grid(row=0, column=2 * i, padx=6, pady=4, sticky="w")
+                cbo = ctk.CTkComboBox(row1, values=values, width=w,
+                                      command=lambda _v: self.refresh_overview())
+                cbo.set(values[0])
+                cbo.grid(row=0, column=2 * i + 1, padx=6, pady=4, sticky="w")
+                self.ov_filters[key] = cbo
+                self.small += [lbl, cbo]
+            glbl = ctk.CTkLabel(row2, text="Group by", anchor="w")
+            glbl._mpt_role = "muted"
+            glbl.grid(row=0, column=0, padx=6, pady=4, sticky="w")
+            self.ov_group = ctk.CTkComboBox(row2, values=[g[0] for g in self.GROUP_BY], width=170,
+                                             command=lambda _v: self.refresh_overview())
+            self.ov_group.set("Attack type")
+            self.ov_group.grid(row=0, column=1, padx=6, pady=4, sticky="w")
+            reset_btn = make_secondary_btn(row2, "Reset filters", command=self.reset_ov_filters)
+            reset_btn.grid(row=0, column=2, padx=6, pady=4, sticky="w")
+            self.small += [glbl, self.ov_group, reset_btn]
+            make_primary_btn(row2, "Save chart as PNG (300 DPI)", PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
+                             command=self.save_chart_png).grid(row=0, column=3, padx=6, pady=4, sticky="e")
+            row2.grid_columnconfigure(3, weight=1)
+
+            self.ov_tabs = PillTabs(tab)
+            self.ov_tabs.pack(fill="both", expand=True, padx=10, pady=8)
+            self.figs = {}
+            self.canvases = {}
+            self.ov_toolbars = {}
+            self._ov_rows = []
+            self._ov_ready = False   # matplotlib figures built lazily on first visit
+            views = ["Bar chart", "Pie / donut", "Mexico map", "Timeline", "Heatmap",
+                     "Escalation", "Gaps & Roles"]
+            for name in views:
+                page = self.ov_tabs.add(name)
+                page.configure(fg_color=THEME["card"], corner_radius=10,
+                               border_width=1, border_color=THEME["border"])
+                page._mpt_role = "card"
+                if name == "Mexico map":
+                    sub = ctk.CTkFrame(page, fg_color="transparent")
+                    sub.pack(side="top", fill="x", padx=4, pady=(2, 2))
+                    self.show_hotspots = ctk.CTkCheckBox(
+                        sub, text="Show municipal hotspots", fg_color=PRIMARY,
+                        hover_color=PRIMARY_HOVER,
+                        command=lambda: self._draw_map(self._ov_rows))
+                    self.show_hotspots.pack(side="left", padx=4)
+                elif name == "Heatmap":
+                    sub = ctk.CTkFrame(page, fg_color="transparent")
+                    sub.pack(side="top", fill="x", padx=4, pady=(2, 2))
+                    ctk.CTkLabel(sub, text="Matrix:", anchor="w").pack(side="left", padx=(4, 2))
+                    self.hm_mode = ctk.CTkComboBox(
+                        sub, values=["State × Attack Type", "Perpetrator × Attack Type"], width=220,
+                        command=lambda _v: self._draw_heatmap(self._ov_rows))
+                    self.hm_mode.set("State × Attack Type")
+                    self.hm_mode.pack(side="left", padx=4)
+                    self.small += [self.hm_mode]
+                elif name == "Gaps & Roles":
+                    sub = ctk.CTkFrame(page, fg_color="transparent")
+                    sub.pack(side="top", fill="x", padx=4, pady=(2, 2))
+                    self.gaps_mode = ctk.CTkComboBox(
+                        sub, values=["Verification & CPJ/CARTA Gaps", "Vulnerability by Beat",
+                                     "Vulnerability by Role"], width=260,
+                        command=lambda _v: self._draw_gaps(self._ov_rows))
+                    self.gaps_mode.set("Verification & CPJ/CARTA Gaps")
+                    self.gaps_mode.pack(side="left", padx=4)
+                    self.small += [self.gaps_mode]
+                # figures/canvases/toolbars are created lazily in _ensure_overview()
+
+        def _ensure_overview(self):
+            """First visit to the Overview tab: import matplotlib/numpy now (keeps
+            startup fast) and create the 7 figures, canvases and toolbars."""
+            if getattr(self, "_ov_ready", False):
+                return
+            _load_mpl()
+            ch = THEME["chart"]
+            for name, page in self.ov_tabs._pages.items():
+                fig = Figure(figsize=(8, 5), dpi=100)
+                fig.patch.set_facecolor(ch["fig"])
+                canvas = FigureCanvasTkAgg(fig, master=page)
+                canvas.get_tk_widget().configure(bg=ch["fig"])
+                canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
+                toolbar = NavigationToolbar2Tk(canvas, page)   # pan/zoom = interactive
+                toolbar.configure(bg=ch["fig"])
+                toolbar.update()
+                toolbar.pack(side="bottom", fill="x")
+                self.figs[name] = fig
+                self.canvases[name] = canvas
+                self.ov_toolbars[name] = toolbar
+            self._ov_ready = True
+            self.refresh_overview()
+
+        def _on_main_tab(self):
+            if self.tabs.get() == "Overview":
+                self._ensure_overview()
+
+        def reset_ov_filters(self):
+            for cbo in self.ov_filters.values():
+                cbo.set(cbo.cget("values")[0])
+            self.ov_group.set("Attack type")
+            self.refresh_overview()
+
+        def refresh_overview(self):
+            rows = all_records(self.con)
+            yrs = distinct_years(self.con)
+            cur = self.ov_filters["year"].get()
+            self.ov_filters["year"].configure(values=["All years"] + yrs)
+            self.ov_filters["year"].set(cur if cur in ["All years"] + yrs else "All years")
+            f = {k: cbo.get() for k, cbo in self.ov_filters.items()}
+
+            def keep(r):
+                if not f["year"].startswith("All") and (r["date"] or "")[:4] != f["year"]:
+                    return False
+                if not f["type"].startswith("All") and r["type"] != f["type"]:
+                    return False
+                if not f["perp"].startswith("All") and (r["perpetrator"] or "") != f["perp"]:
+                    return False
+                if not f["status"].startswith("All") and (r["status"] or "Unconfirmed") != f["status"]:
+                    return False
+                if not f["state"].startswith("All") and r["state"] != f["state"]:
+                    return False
+                return True
+
+            rows = [r for r in rows if keep(r)]
+            self._ov_rows = rows
+            if getattr(self, "_ov_ready", False):
+                self._draw_bar(rows)
+                self._draw_pie(rows)
+                self._draw_map(rows)
+                self._draw_timeline(rows)
+                self._draw_heatmap(rows)
+                self._draw_escalation(rows)
+                self._draw_gaps(rows)
+
+        def _group_counts(self, rows):
+            glabel = self.ov_group.get()
+            gkey = dict(self.GROUP_BY)[glabel]
+            counts = {}
+            for r in rows:
+                if gkey == "year":
+                    v = (r["date"] or "")[:4] or "Unknown"
+                else:
+                    v = r.get(gkey) or ("(none)" if gkey == "perpetrator" else "—")
+                counts[v] = counts.get(v, 0) + 1
+            return glabel, counts
+
+        def _style_ax(self, ax, grid_axis="y"):
+            """Editorial chart styling: hide top/right spines, slate ticks, faint
+            dashed gridlines, theme-aware axes background - publication-ready."""
+            ax.set_facecolor(CH["ax"])
+            for s in ("top", "right"):
+                ax.spines[s].set_visible(False)
+            for s in ("left", "bottom"):
+                if s in ax.spines:
+                    ax.spines[s].set_color(CH["spine"])
+            ax.tick_params(colors=CH["tick"])
+            for lbl in list(ax.get_xticklabels()) + list(ax.get_yticklabels()):
+                lbl.set_color(CH["tick"])
+            if grid_axis:
+                ax.grid(axis=grid_axis, color=CH["grid"], linestyle="--", linewidth=0.8)
+                ax.set_axisbelow(True)
+            ax.title.set_color(CH["text"])
+
+        def _draw_bar(self, rows):
+            fig = self.figs["Bar chart"]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            glabel, counts = self._group_counts(rows)
+            if not counts:
+                ax.text(0.5, 0.5, "No data for the selected filters", ha="center", va="center")
+                ax.axis("off")
+            else:
+                items = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:20]
+                bars = ax.bar([k for k, _ in items], [v for _, v in items], color="#991B1B")
+                ax.bar_label(bars, padding=2)   # counts above each bar
+                ax.set_title(f"Incidents by {glabel.lower()} (n={len(rows)})", color=INK)
+                ax.set_ylabel("Cases", color=MUTED)
+                ax.tick_params(axis="x", rotation=45)
+                for lbl in ax.get_xticklabels():
+                    lbl.set_ha("right")
+                ax.margins(y=0.15)
+                self._style_ax(ax, grid_axis="y")
+            # bottom=0.25 leaves room so angled labels never touch/clip the bottom edge
+            fig.subplots_adjust(bottom=0.25, top=0.90, left=0.08, right=0.98)
+            self.canvases["Bar chart"].draw_idle()
+
+        def _draw_pie(self, rows):
+            fig = self.figs["Pie / donut"]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            glabel, counts = self._group_counts(rows)
+            if not counts:
+                ax.text(0.5, 0.5, "No data for the selected filters", ha="center", va="center")
+                ax.axis("off")
+            else:
+                items = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+                vals = [v for _, v in items]
+                total = sum(vals)
+
+                def autopct(p):
+                    return f"{p:.1f}%\n({round(p * total / 100)})"
+
+                # 7-step burgundy-to-rose palette, cycling cleanly past 7 categories
+                colors = [BURGUNDY_PALETTE[i % len(BURGUNDY_PALETTE)] for i in range(len(vals))]
+                wedges, texts, autotexts = ax.pie(
+                    vals, labels=[k for k, _ in items], autopct=autopct, startangle=90,
+                    colors=colors,
+                    wedgeprops=dict(width=0.52, edgecolor="white"), pctdistance=0.74,
+                    textprops=dict(fontsize=9))
+                for i, at in enumerate(autotexts):
+                    # white bold on the dark burgundy shades; switch to dark charcoal
+                    # only on the light rose shades (#DC788A/#E8A0AD), which appear
+                    # from the 6th category on and never wrap onto a dark slice
+                    light_rose = len(vals) >= 6 and (i % len(BURGUNDY_PALETTE)) in (5, 6)
+                    at.set_color("#1F2937" if light_rose else "#FFFFFF")
+                    at.set_fontweight("bold")
+                for t in texts:               # category labels: dark, outside
+                    t.set_color(INK_SOFT)
+                ax.set_title(f"Share by {glabel.lower()} (n={total})", color=INK)
+                self._style_ax(ax, grid_axis=None)   # hide all spines around the donut
+                for s in ("left", "bottom"):
+                    ax.spines[s].set_visible(False)
+            fig.subplots_adjust(left=0.03, right=0.72, top=0.90, bottom=0.05)
+            self.canvases["Pie / donut"].draw_idle()
+
+        def _draw_map(self, rows):
+            fig = self.figs["Mexico map"]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            counts = {}
+            for r in rows:
+                if r["state"]:
+                    counts[r["state"]] = counts.get(r["state"], 0) + 1
+            try:
+                with open(geojson_path(), encoding="utf-8") as fh:
+                    gj = json.load(fh)
+            except Exception as exc:
+                ax.text(0.5, 0.5, "Map data unavailable: " + str(exc), ha="center", va="center")
+                ax.axis("off")
+                self.canvases["Mexico map"].draw_idle()
+                return
+            vmax = max(1, max(counts.values()) if counts else 1)
+            cmap = matplotlib.colormaps["Reds"]
+            norm = mcolors.Normalize(vmin=0, vmax=vmax)
+            xs_all, ys_all = [], []
+            centroids = {}
+            for feat in gj["features"]:
+                state = geo_name_to_state(feat["properties"].get("name", ""))
+                c = counts.get(state, 0) if state else 0
+                color = cmap(norm(c)) if c else CH["map_zero"]
+                geom = feat["geometry"]
+                polys = geom["coordinates"] if geom["type"] == "MultiPolygon" else [geom["coordinates"]]
+                for poly in polys:
+                    for ring in poly:
+                        xs = [p[0] for p in ring]
+                        ys = [p[1] for p in ring]
+                        xs_all += xs
+                        ys_all += ys
+                        if state:
+                            sx, sy, n = centroids.get(state, (0.0, 0.0, 0))
+                            centroids[state] = (sx + sum(xs), sy + sum(ys), n + len(xs))
+                        ax.add_patch(mpatches.Polygon(list(zip(xs, ys)), closed=True,
+                                                      facecolor=color, edgecolor=CH["map_edge"], linewidth=0.4))
+            # state centroids for the municipal-hotspot fallback
+            state_centroids = {s: (v[0] / v[2], v[1] / v[2]) for s, v in centroids.items() if v[2]}
+            if xs_all:
+                ax.set_xlim(min(xs_all), max(xs_all))
+                ax.set_ylim(min(ys_all), max(ys_all))
+            ax.set_aspect("equal")
+            ax.axis("off")
+            ax.set_title(f"Cases per state (n={len(rows)})", pad=12, color=INK)
+            fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=ax, shrink=0.55, label="Cases")
+            # municipal hotspot overlay: proportional burgundy circles
+            if getattr(self, "show_hotspots", None) is not None and self.show_hotspots.get():
+                agg = {}
+                for r in rows:
+                    c = muni_coord(r["municipality"] or "", r["state"], state_centroids)
+                    if c:
+                        agg[c] = agg.get(c, 0) + 1
+                for (lon, lat), n in agg.items():
+                    ax.scatter([lon], [lat], s=40 + n * 160, color="#7A1228", edgecolor="white",
+                               alpha=0.85, linewidth=1.2, zorder=5)
+                if agg:
+                    ax.scatter([], [], s=140, color="#7A1228", edgecolor="white", alpha=0.85,
+                               label="Municipal hotspots (size = cases)")
+                    ax.legend(loc="lower left", fontsize=8)
+            # top=0.88 + title pad=12 so the title is never cut off at the top edge
+            fig.subplots_adjust(top=0.88, bottom=0.05, left=0.02, right=0.86)
+            self.canvases["Mexico map"].draw_idle()
+
+        def _draw_timeline(self, rows):
+            fig = self.figs["Timeline"]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            year_f = self.ov_filters["year"].get()
+            glabel = self.ov_group.get()
+            # timeline stacks by attack type / perpetrator / verification status
+            gkey = {"State": "type", "Media outlet": "type", "Year": "type",
+                    "Attack type": "type", "Perpetrator": "perpetrator",
+                    "Verification status": "status"}[glabel]
+
+            def cat_of(r):
+                return r.get(gkey) or ("Unconfirmed" if gkey == "status" else "—")
+
+            if year_f.startswith("All"):
+                xs = sorted({(r["date"] or "")[:4] for r in rows if r["date"]})
+                xlabels = xs
+
+                def bucket(r):
+                    return (r["date"] or "")[:4]
+            else:
+                xs = [f"{year_f}-{m:02d}" for m in range(1, 13)]
+                xlabels = [f"{m:02d}" for m in range(1, 13)]
+
+                def bucket(r):
+                    return (r["date"] or "")[:7]
+
+            if not rows:
+                ax.text(0.5, 0.5, "No data for the selected filters", ha="center", va="center")
+                ax.axis("off")
+            else:
+                cats = sorted({cat_of(r) for r in rows})
+                bottoms = [0] * len(xs)
+                for ci, cat in enumerate(cats):
+                    vals = [sum(1 for r in rows if bucket(r) == x and cat_of(r) == cat) for x in xs]
+                    ax.bar(range(len(xs)), vals, bottom=bottoms, width=0.75,
+                           color=BURGUNDY_PALETTE[ci % len(BURGUNDY_PALETTE)], label=str(cat))
+                    bottoms = [b + v for b, v in zip(bottoms, vals)]
+                ax.set_xticks(range(len(xs)))
+                ax.set_xticklabels(xlabels, rotation=45, ha="right", fontsize=8)
+                ax.yaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+                ax.set_ylabel("Cases", color=MUTED)
+                period = "years" if year_f.startswith("All") else f"months of {year_f}"
+                ax.set_title(f"Incident trend over {period} by {glabel.lower()} (n={len(rows)})", color=INK)
+                ax.legend(fontsize=8, ncol=2)
+                ax.margins(y=0.15)
+                self._style_ax(ax, grid_axis="y")
+            fig.subplots_adjust(bottom=0.22, top=0.90, left=0.08, right=0.98)
+            self.canvases["Timeline"].draw_idle()
+
+        def _draw_heatmap(self, rows):
+            fig = self.figs["Heatmap"]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            mode = self.hm_mode.get()
+            row_key = "state" if mode.startswith("State") else "perpetrator"
+            row_name = "State" if row_key == "state" else "Perpetrator"
+            rvals = [r.get(row_key) or ("(none)" if row_key == "perpetrator" else "—") for r in rows]
+            cvals = [r["type"] for r in rows]
+            rcount = {}
+            for v in rvals:
+                rcount[v] = rcount.get(v, 0) + 1
+            ccount = {}
+            for v in cvals:
+                ccount[v] = ccount.get(v, 0) + 1
+            rord = sorted(rcount, key=lambda v: (-rcount[v], str(v)))[:15]
+            cord = sorted(ccount, key=lambda v: (-ccount[v], str(v)))
+            if not rows:
+                ax.text(0.5, 0.5, "No data for the selected filters", ha="center", va="center")
+                ax.axis("off")
+            else:
+                ri = {v: i for i, v in enumerate(rord)}
+                ci = {v: j for j, v in enumerate(cord)}
+                M = np.zeros((len(rord), len(cord)))
+                for r in rows:
+                    rv = r.get(row_key) or ("(none)" if row_key == "perpetrator" else "—")
+                    if rv in ri:
+                        M[ri[rv], ci[r["type"]]] += 1
+                im = ax.imshow(M, cmap="Reds", aspect="auto")
+                vmax = M.max() if M.size else 1
+                for i in range(len(rord)):
+                    for j in range(len(cord)):
+                        v = int(M[i, j])
+                        ax.text(j, i, str(v), ha="center", va="center", fontsize=8,
+                                color="#FFFFFF" if (vmax and v / vmax > 0.55) else CH["cell_text"])
+                ax.set_xticks(range(len(cord)))
+                ax.set_xticklabels(cord, rotation=45, ha="right", fontsize=8)
+                ax.set_yticks(range(len(rord)))
+                ax.set_yticklabels(rord, fontsize=8)
+                ax.set_xticks(np.arange(-0.5, len(cord), 1), minor=True)
+                ax.set_yticks(np.arange(-0.5, len(rord), 1), minor=True)
+                ax.grid(which="minor", color="white", linewidth=1.5)
+                ax.tick_params(which="minor", length=0)
+                ax.set_title(f"{row_name} × Attack type (top {len(rord)} rows, n={len(rows)})", color=INK)
+                fig.colorbar(im, ax=ax, shrink=0.8, label="Cases")
+                self._style_ax(ax, grid_axis=None)   # keep crisp white cell gridlines only
+                ax.grid(which="minor", color="white", linewidth=1.5)  # re-assert after style pass
+            fig.subplots_adjust(bottom=0.30, left=0.24, top=0.90, right=0.86)
+            self.canvases["Heatmap"].draw_idle()
+
+        def _draw_escalation(self, rows):
+            fig = self.figs["Escalation"]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            by_victim = {}
+            for r in rows:
+                by_victim.setdefault(r["victim"], []).append(r)
+            multi = {v: sorted(incs, key=lambda r: r["date"])
+                     for v, incs in by_victim.items() if len(incs) >= 2}
+            if len(multi) < 2:
+                ax.text(0.5, 0.5, "Fewer than 2 journalists with 2+ incidents match the current filters.",
+                        ha="center", va="center", fontsize=11, color=MUTED)
+                ax.axis("off")
+            else:
+                names = sorted(multi, key=lambda v: (-len(multi[v]), v))[:12]
+                sev_color = {"Killing": "#580C1F", "Disappearance": "#7A1228",
+                             "Physical assault": "#9E1B32", "Threat / intimidation": "#B8334A"}
+                for y, name in enumerate(names):
+                    incs = multi[name]
+                    xs = [datetime.strptime(r["date"], "%Y-%m-%d") for r in incs]
+                    ax.plot(xs, [y] * len(xs), color="#CC5268", lw=1.5, zorder=1)
+                    for r, x in zip(incs, xs):
+                        ax.scatter([x], [y], s=70, zorder=2, edgecolor="white",
+                                   color=sev_color.get(r["type"], "#DC788A"))
+                        ax.annotate(f"{r['date']} · {r['type']}", (x, y),
+                                    textcoords="offset points", xytext=(0, 8),
+                                    fontsize=6.5, ha="center", color=INK_SOFT)
+                ax.set_yticks(range(len(names)))
+                ax.set_yticklabels(names, fontsize=9)
+                ax.invert_yaxis()
+                ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+                ax.set_title("Repeat-target journalists: incident progression (2+ incidents each)", color=INK)
+                self._style_ax(ax, grid_axis="x")
+                fig.autofmt_xdate(rotation=30)
+            fig.subplots_adjust(bottom=0.18, top=0.90, left=0.22, right=0.98)
+            self.canvases["Escalation"].draw_idle()
+
+        def _draw_gaps(self, rows):
+            fig = self.figs["Gaps & Roles"]
+            fig.clear()
+            mode = self.gaps_mode.get()
+            if mode == "Verification & CPJ/CARTA Gaps":
+                ax1 = fig.add_subplot(121)
+                ax2 = fig.add_subplot(122)
+                scount = {}
+                for r in rows:
+                    s = r["state"] or "—"
+                    scount[s] = scount.get(s, 0) + 1
+                states = sorted(scount, key=lambda v: (-scount[v], v))[:10]
+                conf = [sum(1 for r in rows if (r["state"] or "—") == s and r["status"] == "Confirmed") for s in states]
+                under = [sum(1 for r in rows if (r["state"] or "—") == s and r["status"] == "Under investigation") for s in states]
+                unconf = [scount[s] - c - u for s, c, u in zip(states, conf, under)]
+                ax1.barh(states, conf, color="#7A1228", label="Confirmed")
+                ax1.barh(states, under, left=conf, color="#B8334A", label="Under investigation")
+                ax1.barh(states, unconf, left=[c + u for c, u in zip(conf, under)],
+                         color="#E8A0AD", label="Unconfirmed")
+                for i, s in enumerate(states):
+                    ax1.text(scount[s] + 0.15, i, str(scount[s]), va="center", fontsize=8, color=INK_SOFT)
+                ax1.invert_yaxis()
+                ax1.legend(fontsize=7, loc="lower right")
+                ax1.set_title("Verification status by state", fontsize=10, color=INK)
+                ax1.set_xlabel("Cases", color=MUTED)
+                self._style_ax(ax1, grid_axis="x")
+                cpj_yes = [sum(1 for r in rows if (r["state"] or "—") == s and r.get("cpj_documented") == "Yes") for s in states]
+                carta_yes = [sum(1 for r in rows if (r["state"] or "—") == s and r.get("carta_id")) for s in states]
+                ax2.barh(states, cpj_yes, color="#7A1228", label="CPJ documented")
+                ax2.barh(states, [scount[s] - c for s, c in zip(states, cpj_yes)], left=cpj_yes,
+                         color="#E8A0AD", label="Not documented")
+                ax2.scatter(carta_yes, range(len(states)), marker="D", s=28, color="#580C1F",
+                            zorder=3, label="CARTA logged")
+                ax2.invert_yaxis()
+                ax2.legend(fontsize=7, loc="lower right")
+                ax2.set_title("CPJ / CARTA documentation by state", fontsize=10, color=INK)
+                ax2.set_xlabel("Cases", color=MUTED)
+                self._style_ax(ax2, grid_axis="x")
+                fig.suptitle("Verification & documentation gaps (top 10 states)", fontsize=12, color=INK)
+                fig.subplots_adjust(left=0.16, right=0.98, top=0.86, bottom=0.14, wspace=0.55)
+            else:
+                ax = fig.add_subplot(111)
+                jrows = self.con.execute("SELECT * FROM journalists").fetchall()
+                jmap = {j["name"]: jrow_to_dict(j) for j in jrows}
+                key = "beat" if "Beat" in mode else "role_title"
+                counts = {}
+                for r in rows:
+                    j = jmap.get(r["victim"])
+                    v = ((j.get(key) if j else "") or r.get("role") or "Unspecified")
+                    counts[v] = counts.get(v, 0) + 1
+                items = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
+                if not items:
+                    ax.text(0.5, 0.5, "No data for the selected filters", ha="center", va="center")
+                    ax.axis("off")
+                else:
+                    labels = [k for k, _ in items][::-1]
+                    vals = [v for _, v in items][::-1]
+                    bars = ax.barh(labels, vals, color="#7A1228")
+                    ax.bar_label(bars, padding=3)
+                    ax.xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+                    ax.set_xlabel("Cases", color=MUTED)
+                    ax.set_title(f"{mode} (n={len(rows)})", color=INK)
+                    self._style_ax(ax, grid_axis="x")
+                fig.subplots_adjust(left=0.24, right=0.96, top=0.90, bottom=0.12)
+            self.canvases["Gaps & Roles"].draw_idle()
+
+        def save_chart_png(self):
+            from tkinter import filedialog, messagebox
+            name = self.ov_tabs.get()
+            fig = self.figs.get(name)
+            if fig is None:
+                return
+            path = filedialog.asksaveasfilename(
+                parent=self, defaultextension=".png",
+                initialfile="chart-" + name.lower().replace(" ", "-") + ".png",
+                filetypes=[("PNG image", "*.png")])
+            if not path:
+                return
+            fig.savefig(path, dpi=300)
+            messagebox.showinfo("Chart saved", "Saved 300-DPI PNG to:\n" + path)
+
+        # ----- form logic -----
+        def read_form(self):
+            g = lambda k: (self.f[k].get("1.0", "end").strip() if isinstance(self.f[k], ctk.CTkTextbox)
+                           else self.f[k].get().strip())
+            perp = g("perpetrator")
+            return {
+                "id": self.editing_id or new_id(),
+                "date": g("date"),
+                "state": g("state"),
+                "municipality": g("municipality"),
+                "victim": g("victim"),
+                "outlet": g("outlet"),
+                "role": g("role"),
+                "type": g("type"),
+                "perpetrator": "" if perp == "(none)" else perp,
+                "perpetratorDetail": g("perpetratorDetail"),
+                "status": g("status") or "Unconfirmed",
+                "cpj_documented": g("cpj_documented") or "Pending",
+                "carta_id": g("carta_id"),
+                "source": g("source"),
+                "notes": g("notes"),
+                "createdAt": "",
+                "updatedAt": datetime.now().isoformat(),
+            }
+
+        def reset_form(self):
+            self.editing_id = None
+            for k, w in self.f.items():
+                if isinstance(w, ctk.CTkTextbox):
+                    w.delete("1.0", "end")
+                elif isinstance(w, ctk.CTkComboBox):
+                    w.set("(none)" if k == "perpetrator" else
+                          ("Unconfirmed" if k == "status" else
+                           ("Pending" if k == "cpj_documented" else "")))
+                else:
+                    w.delete(0, "end")
+            self.form_title.configure(text="Add an incident")
+            self.save_btn.configure(text="Save incident")
+            self.cancel_btn.pack_forget()
+
+        def on_save(self):
+            rec = self.read_form()
+            if self.editing_id:
+                old = self.con.execute("SELECT createdAt FROM incidents WHERE id=?", (self.editing_id,)).fetchone()
+                rec["createdAt"] = old["createdAt"] if old else datetime.now().isoformat()
+            else:
+                rec["createdAt"] = datetime.now().isoformat()
+            if not valid_date(rec["date"]):
+                from tkinter import messagebox
+                messagebox.showerror("Invalid date", "Date must be a real date in YYYY-MM-DD format.")
+                return
+            if not rec["state"] or not rec["victim"] or not rec["type"]:
+                from tkinter import messagebox
+                messagebox.showerror("Missing fields", "Please fill in date, state, journalist name, and attack type.")
+                return
+            upsert(self.con, rec)
+            ensure_journalist_for_incident(self.con, rec["victim"], rec["outlet"], rec["state"])
+            self.reset_form()
+            self.refresh()
+
+        def load_into_form(self, rec):
+            self.editing_id = rec["id"]
+            vals = {"date": rec["date"], "state": rec["state"], "municipality": rec["municipality"],
+                    "victim": rec["victim"], "outlet": rec["outlet"], "role": rec["role"],
+                    "type": rec["type"], "perpetrator": rec["perpetrator"] or "(none)",
+                    "perpetratorDetail": rec["perpetratorDetail"], "status": rec["status"] or "Unconfirmed",
+                    "cpj_documented": rec.get("cpj_documented") or "Pending",
+                    "carta_id": rec.get("carta_id") or "",
+                    "source": rec["source"]}
+            for k, v in vals.items():
+                w = self.f[k]
+                if isinstance(w, ctk.CTkComboBox):
+                    w.set(v)
+                else:
+                    w.delete(0, "end")
+                    w.insert(0, v)
+            self.f["notes"].delete("1.0", "end")
+            self.f["notes"].insert("1.0", rec["notes"])
+            self.form_title.configure(text="Edit incident")
+            self.save_btn.configure(text="Save changes")
+            self.cancel_btn.pack(side="left", padx=8)
+            self.tabs.set("Records")
+
+        def selected_id(self):
+            return self.table.selected_id()
+
+        def on_table_header(self, key):
+            """Click a column header: sort ascending; click again: descending."""
+            if self.sort_key == key:
+                self.sort_asc = not self.sort_asc
+            else:
+                self.sort_key = key
+                self.sort_asc = True
+            self.table.set_sort_indicator(key, self.sort_asc)
+            self.refresh_table()
+
+        def update_selection_buttons(self):
+            on = self.table.selected_id() is not None
+            for b in (self.edit_btn, self.del_btn, self.src_btn, self.case_btn):
+                set_btn_enabled(b, on)
+
+        def view_case_file_selected(self):
+            rid = self.selected_id()
+            if not rid:
+                return
+            row = self.con.execute("SELECT victim FROM incidents WHERE id=?", (rid,)).fetchone()
+            if row and row["victim"]:
+                self.open_case_file_by_name(row["victim"])
+
+        def open_case_file_by_name(self, name):
+            try:
+                j = get_journalist_by_name(self.con, name)
+                if not j:
+                    row = self.con.execute(
+                        "SELECT outlet, state FROM incidents WHERE victim=? LIMIT 1", (name,)).fetchone()
+                    ensure_journalist_for_incident(self.con, name,
+                                                   row["outlet"] if row else "",
+                                                   row["state"] if row else "")
+                    j = get_journalist_by_name(self.con, name)
+                existing = self.case_windows.get(j["id"])
+                if existing is not None and existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_force()
+                    return existing
+                # NOTE: never call .resizable() or .transient() on a CTkToplevel here -
+                # a known CustomTkinter/Windows bug where .resizable() stops the window
+                # from appearing. CTkToplevel is already resizable with native
+                # minimize/maximize/close buttons when .transient() is omitted.
+                win = CaseFileWindow(self, j["id"])
+                win.deiconify()
+                win.update_idletasks()
+                self.case_windows[j["id"]] = win
+                win.protocol("WM_DELETE_WINDOW", lambda w=win: self._close_case(w))
+                win.after(150, lambda: (win.lift(), win.focus_force()))
+                return win
+            except Exception as exc:
+                messagebox.showerror("Could not open Case File", str(exc))
+                return None
+
+        def _close_case(self, win):
+            self.case_windows.pop(win.jid, None)
+            win.destroy()
+
+        def edit_record_by_id(self, rid):
+            row = self.con.execute("SELECT * FROM incidents WHERE id=?", (rid,)).fetchone()
+            if row:
+                self.load_into_form(row_to_dict(row))
+
+        def edit_selected(self):
+            rid = self.selected_id()
+            if rid:
+                self.edit_record_by_id(rid)
+
+        def delete_selected(self):
+            from tkinter import messagebox
+            rid = self.selected_id()
+            if not rid:
+                return
+            row = self.con.execute("SELECT victim, date FROM incidents WHERE id=?", (rid,)).fetchone()
+            if not row:
+                return
+            if messagebox.askyesno("Delete record",
+                                   'Delete the record for "%s" (%s)? This cannot be undone.'
+                                   % (row["victim"], row["date"])):
+                delete_record(self.con, rid)
+                self.reset_form()
+                self.refresh()
+
+        def open_source(self):
+            rid = self.selected_id()
+            if not rid:
+                return
+            row = self.con.execute("SELECT source FROM incidents WHERE id=?", (rid,)).fetchone()
+            if row and row["source"].startswith("http"):
+                webbrowser.open(row["source"])
+
+        def clear_filters(self):
+            self.q.delete(0, "end")
+            self.f_year.set("All years")
+            self.f_state.set("All states")
+            self.f_type.set("All types")
+            self.refresh_table()
+
+        # ----- export / import / samples -----
+        def export_json(self):
+            from tkinter import filedialog, messagebox
+            path = filedialog.asksaveasfilename(
+                parent=self, defaultextension=".json",
+                initialfile="press-attacks-mexico-" + date.today().isoformat() + ".json",
+                filetypes=[("JSON", "*.json")])
+            if not path:
+                return
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(export_json_text(all_records(self.con)))
+            messagebox.showinfo("Export complete", "Saved " + path)
+
+        def export_csv(self):
+            from tkinter import filedialog, messagebox
+            path = filedialog.asksaveasfilename(
+                parent=self, defaultextension=".csv",
+                initialfile="press-attacks-mexico-" + date.today().isoformat() + ".csv",
+                filetypes=[("CSV", "*.csv")])
+            if not path:
+                return
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(export_csv_text(all_records(self.con)))
+            messagebox.showinfo("Export complete", "Saved " + path)
+
+        def import_json(self):
+            from tkinter import filedialog, messagebox
+            path = filedialog.askopenfilename(parent=self, filetypes=[("JSON", "*.json")])
+            if not path:
+                return
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                added, updated = import_records(self.con, data)
+                self.refresh()
+                messagebox.showinfo("Import complete", "%d added, %d updated." % (added, updated))
+            except Exception as exc:
+                messagebox.showerror("Import failed", str(exc))
+
+        def load_samples(self):
+            for s in SAMPLES:
+                upsert(self.con, make_sample(s))
+            self.refresh()
+
+        # ----- rendering -----
+        def refresh(self):
+            self.refresh_table()
+            rows = all_records(self.con)
+            m = compute_metrics(rows)
+            self.stat_nums["total"].configure(text=str(m["total"]))
+            self.stat_nums["killings"].configure(text=str(m["killings"]))
+            self.stat_nums["disappearances"].configure(text=str(m["disappearances"]))
+            self.stat_nums["recent12"].configure(text=str(m["recent12"]))
+            self.stat_nums["confirmed"].configure(text=str(m["confirmed"]))
+            # year filter keeps its selection if still valid
+            cur = self.f_year.get()
+            yrs = distinct_years(self.con)
+            self.f_year.configure(values=["All years"] + yrs)
+            self.f_year.set(cur if cur in (["All years"] + yrs) else "All years")
+            self.refresh_overview()
+
+        def refresh_table(self):
+            self.table.clear()
+            search = self.q.get().strip()
+            year = "" if self.f_year.get() == "All years" else self.f_year.get()
+            state = "" if self.f_state.get() == "All states" else self.f_state.get()
+            type_ = "" if self.f_type.get() == "All types" else self.f_type.get()
+            rows = list_records(self.con, search=search, year=year, state=state, type_=type_)
+            key = self.sort_key or "date"
+            asc = self.sort_asc if self.sort_key else False  # default: date descending
+            rows.sort(key=lambda r: str(r.get(key) or "").lower(), reverse=not asc)
+            for r in rows:
+                self.table.add_row(r)
+            self.table._on_canvas_resize()
+            # keep empty-state label visibility in sync with total records
+            total = len(all_records(self.con))
+            if total == 0:
+                self.empty_lbl.pack(pady=20)
+                self.sample_btn.pack(side="right")
+            else:
+                self.empty_lbl.pack_forget()
+                self.sample_btn.pack_forget()
+            self.update_selection_buttons()
+
+    app = App()
+    return app
+
+
+def main():
+    if "--selftest" in sys.argv:
+        run_selftest()
+        return
+    if "--print-db-path" in sys.argv:
+        p = get_db_path()
+        print(p)
+        if getattr(sys, "frozen", False):
+            with open(os.path.join(os.path.dirname(sys.executable), "db_path.txt"), "w", encoding="utf-8") as fh:
+                fh.write(p + "\n")
+        return
+    if "--init-db" in sys.argv:
+        con = connect()
+        con.close()
+        print(get_db_path())
+        if getattr(sys, "frozen", False):
+            with open(os.path.join(os.path.dirname(sys.executable), "db_created.txt"), "w", encoding="utf-8") as fh:
+                fh.write(get_db_path() + "\n")
+        return
+    app = build_gui()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
