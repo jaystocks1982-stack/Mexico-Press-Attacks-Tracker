@@ -6,3 +6,4 @@ selftest_result.txt
 db_path.txt
 db_created.txt
 *.pyc
+ui_settings.json
