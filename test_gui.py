@@ -1,0 +1,26 @@
+import os, sys, tempfile, time
+tmp = tempfile.mkdtemp(prefix='mpt-preload-')
+os.environ['MPT_DB_PATH'] = os.path.join(tmp, 't.db')
+sys.argv = ['app.py']
+t0 = time.time()
+import app
+con = app.connect()
+for s in app.SAMPLES:
+    app.upsert(con, app.make_sample(s))
+con.close()
+print('import: %.2fs mpl_loaded=%s' % (time.time()-t0, bool(app.__dict__.get('_MPL_LOADED'))))
+t0 = time.time()
+gui = app.build_gui()
+gui.update_idletasks(); gui.update()
+print('build_gui: %.2fs mpl_loaded=%s state=%s' % (time.time()-t0, bool(app.__dict__.get('_MPL_LOADED')), gui.state()))
+time.sleep(3.0)
+gui.update()
+print('after preload wait: mpl_loaded=%s geojson=%s ov_ready=%s' % (bool(app.__dict__.get('_MPL_LOADED')), bool(app.__dict__.get('GEOJSON')), gui._ov_ready))
+t0 = time.time()
+gui.tabs.set('Overview')
+gui.update_idletasks(); gui.update()
+print('Overview switch: %.3fs ov_ready=%s figs=%d' % (time.time()-t0, gui._ov_ready, len(gui.figs)))
+print('bars drawn:', len(gui.figs['Bar chart'].axes[0].patches))
+print('state after:', gui.state())
+gui.destroy()
+print('GUI_TEST OK')

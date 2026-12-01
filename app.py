@@ -176,6 +176,7 @@ def _load_mpl():
         return
     import matplotlib
     matplotlib.use("TkAgg")
+    import matplotlib.pyplot as plt
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
     import matplotlib.patches as mpatches
@@ -184,7 +185,7 @@ def _load_mpl():
     import matplotlib.ticker as mticker
     import numpy as np
     from matplotlib.cm import ScalarMappable
-    globals().update(matplotlib=matplotlib, Figure=Figure,
+    globals().update(matplotlib=matplotlib, plt=plt, Figure=Figure,
                      FigureCanvasTkAgg=FigureCanvasTkAgg,
                      NavigationToolbar2Tk=NavigationToolbar2Tk,
                      mpatches=mpatches, mcolors=mcolors, mdates=mdates,
@@ -1655,6 +1656,37 @@ def build_gui():
                 num.configure(font=ctk.CTkFont(size=16, weight="bold"))
             self.form_title.configure(font=ctk.CTkFont(size=12, weight="bold"))
             self.refresh()
+            # open maximized by default
+            try:
+                self.state("zoomed")
+                self.after(50, lambda: self.state("zoomed"))
+            except Exception:
+                pass
+            self._preload_mpl()
+
+        def _preload_mpl(self):
+            """Warm matplotlib/numpy AND parse the 3.9MB states GeoJSON in a daemon
+            thread shortly after launch; then build the 7 chart canvases on the main
+            thread during idle time, so clicking Overview later is instant."""
+            def work():
+                try:
+                    _load_mpl()
+                except Exception:
+                    pass
+                try:
+                    with open(geojson_path(), encoding="utf-8") as fh:
+                        globals()["GEOJSON"] = json.load(fh)
+                except Exception:
+                    pass
+            self.after(400, lambda: threading.Thread(target=work, daemon=True).start())
+            # once the background import is surely done, pre-build the charts off-screen
+            self.after(1800, lambda: self._safe_ensure_overview())
+
+        def _safe_ensure_overview(self):
+            try:
+                self._ensure_overview()
+            except Exception:
+                pass
 
         def _apply_theme(self):
             """Re-color the entire main window in place for the active THEME."""
@@ -2043,6 +2075,9 @@ def build_gui():
 
         def _on_main_tab(self):
             if self.tabs.get() == "Overview":
+                # pill state + visible frame already swapped by PillTabs.set();
+                # force a repaint now so the tab switch feels instant, then build charts
+                self.update_idletasks()
                 self._ensure_overview()
 
         def reset_ov_filters(self):
@@ -2183,8 +2218,11 @@ def build_gui():
                 if r["state"]:
                     counts[r["state"]] = counts.get(r["state"], 0) + 1
             try:
-                with open(geojson_path(), encoding="utf-8") as fh:
-                    gj = json.load(fh)
+                gj = globals().get("GEOJSON")
+                if gj is None:   # preload thread hasn't finished: parse now
+                    with open(geojson_path(), encoding="utf-8") as fh:
+                        gj = json.load(fh)
+                        globals()["GEOJSON"] = gj
             except Exception as exc:
                 ax.text(0.5, 0.5, "Map data unavailable: " + str(exc), ha="center", va="center")
                 ax.axis("off")
