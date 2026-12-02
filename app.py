@@ -2236,11 +2236,11 @@ def build_gui():
 
         def _on_tl_resize(self, e=None):
             # re-wrap timeline text when the window is maximized
-            w = max(300, self.tl_inner.winfo_width() - 70)
+            w = self._tl_wrap()
 
             def fix(parent):
                 for c in parent.winfo_children():
-                    if isinstance(c, ctk.CTkLabel):
+                    if isinstance(c, (ctk.CTkLabel, tk.Label)):
                         try:
                             c.configure(wraplength=w)
                         except Exception:
@@ -2248,9 +2248,17 @@ def build_gui():
                     fix(c)
             fix(self.tl_inner)
 
+        def _tl_wrap(self):
+            """Current wrap width for timeline labels (never clips at the right edge)."""
+            try:
+                return max(300, self.tl_inner.winfo_width() - 40)
+            except Exception:
+                return 700
+
         def render_timeline(self):
             for w in self.tl_inner.winfo_children():
                 w.destroy()
+            wrap = self._tl_wrap()
             incs = incidents_for_journalist(self.con, self.j["name"])
             if not incs:
                 ctk.CTkLabel(self.tl_inner, text=ui_s("No incidents recorded for this journalist yet."),
@@ -2282,23 +2290,26 @@ def build_gui():
                         + (f"  ·  {ui_s('Gender:')} {s_tr(r.get('gender'))}" if (r.get('gender') or 'Unspecified') != 'Unspecified' else "")
                         + (f"  ·  {ui_s('GBV:')} {s_tr(r.get('gender_violence'))}" if (r.get('gender_violence') or 'No') != 'No' else "")
                         + (f"  ·  {ui_s('Group:')} {s_tr(r.get('vulnerable_group'))}" if (r.get('vulnerable_group') or 'None / Unspecified') != 'None / Unspecified' else ""))
-                ctk.CTkLabel(body, text=meta, anchor="w", wraplength=700).pack(anchor="w", pady=(2, 0))
+                ctk.CTkLabel(body, text=meta, anchor="w", wraplength=wrap).pack(anchor="w", pady=(2, 0))
                 if r["perpetratorDetail"]:
-                    pd = ctk.CTkLabel(body, text="", anchor="w", wraplength=700, justify="left",
+                    pd = ctk.CTkLabel(body, text="", anchor="w", wraplength=wrap, justify="left",
                                       text_color=T2("ink_soft"), font=ctk.CTkFont(size=10, slant="italic"))
                     pd._mpt_role = "soft"
                     pd.pack(anchor="w", pady=(2, 0))
                     self._narr_set(pd, r["perpetratorDetail"], "incidents", r["id"], "perp_details")
                 if r["notes"]:
-                    nl = ctk.CTkLabel(body, text="", anchor="w", wraplength=700,
+                    nl = ctk.CTkLabel(body, text="", anchor="w", wraplength=wrap,
                                       justify="left")
                     nl.pack(anchor="w", pady=(2, 0))
                     self._narr_set(nl, r["notes"], "incidents", r["id"], "notes")
                 if r["source"]:
                     l = tk.Label(body, text=r["source"], fg=BURGUNDY, cursor="hand2", anchor="w",
+                                 wraplength=wrap,
                                  font=("Segoe UI", 9, "underline"))
                     l.pack(anchor="w", pady=(2, 0))
                     l.bind("<Button-1>", lambda e, u=r["source"]: _open_web(u))
+            # re-apply correct wraplength once the window has its real width
+            self.after(50, self._on_tl_resize)
 
         # ----- articles card -----
         def _build_articles_card(self, parent):
@@ -2413,7 +2424,20 @@ def build_gui():
             tmp = fh.name
             fh.close()
             build_case_pdf(tmp, *self._dossier_data())
-            os.startfile(tmp, "print")
+            # "print" shell verb fails when a browser is the default PDF viewer;
+            # fall back to just opening the PDF (viewer/browser shows its Print dialog)
+            try:
+                os.startfile(tmp, "print")
+            except OSError:
+                try:
+                    os.startfile(tmp)
+                except OSError:
+                    try:
+                        from pathlib import Path
+                        webbrowser.open(Path(tmp).as_uri())
+                    except Exception as exc:
+                        messagebox.showerror("Print failed",
+                                             "Could not open the PDF for printing:\n" + str(exc))
 
         def apply_theme(self):
             """Live in-place re-theme of an open dossier window."""
