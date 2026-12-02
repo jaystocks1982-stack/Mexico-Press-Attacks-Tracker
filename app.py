@@ -76,6 +76,7 @@ COLUMNS = [
     "id", "date", "state", "municipality", "victim", "outlet", "role", "type",
     "perpetrator", "perpetratorDetail", "status", "source", "notes",
     "createdAt", "updatedAt", "cpj_documented", "carta_id",
+    "target_type", "gender", "gender_violence", "vulnerable_group",
 ]
 
 SCHEMA = """
@@ -96,13 +97,17 @@ CREATE TABLE IF NOT EXISTS incidents (
   createdAt TEXT,
   updatedAt TEXT,
   cpj_documented TEXT DEFAULT 'Pending',
-  carta_id TEXT DEFAULT ''
+  carta_id TEXT DEFAULT '',
+  target_type TEXT DEFAULT 'Journalist',
+  gender TEXT DEFAULT 'Unspecified',
+  gender_violence TEXT DEFAULT 'No',
+  vulnerable_group TEXT DEFAULT 'None / Unspecified'
 );
 """
 
 JOURNALIST_COLUMNS = ["id", "name", "age", "city", "state", "outlet", "role_title",
                       "beat", "bio", "photo_filename", "cpj_documented", "carta_entry",
-                      "carta_id"]
+                      "carta_id", "gender", "vulnerable_group"]
 
 JOURNALISTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS journalists (
@@ -118,9 +123,21 @@ CREATE TABLE IF NOT EXISTS journalists (
   photo_filename TEXT,
   cpj_documented TEXT,
   carta_entry TEXT,
-  carta_id TEXT
+  carta_id TEXT,
+  gender TEXT DEFAULT 'Unspecified',
+  vulnerable_group TEXT DEFAULT 'None / Unspecified'
 );
 """
+
+# Target / gender / vulnerable-group reference data
+TARGET_TYPES = ["Journalist", "News Outlet"]
+GENDERS = ["Unspecified", "Female", "Male", "Non-binary"]
+GBV_OPTIONS = ["No", "Yes", "Suspected / Under investigation"]
+VULN_GROUPS = ["None / Unspecified", "Indigenous community", "Afro-descendant",
+               "LGBTQ+", "Community / rural radio", "Other"]
+GROUP_FILTERS = ["All targets & groups", "News Outlets only", "Female journalists",
+                 "Gender-based violence", "Indigenous community", "Afro-descendant",
+                 "LGBTQ+", "Community / rural radio"]
 
 ARTICLES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS journalist_articles (
@@ -207,7 +224,16 @@ def migrate(con):
         con.execute("ALTER TABLE incidents ADD COLUMN cpj_documented TEXT DEFAULT 'Pending'")
     if "carta_id" not in cols:
         con.execute("ALTER TABLE incidents ADD COLUMN carta_id TEXT DEFAULT ''")
+    # target / gender / GBV / vulnerable-group columns (safe, additive only)
+    for col, dflt in [("target_type", "'Journalist'"), ("gender", "'Unspecified'"),
+                      ("gender_violence", "'No'"), ("vulnerable_group", "'None / Unspecified'")]:
+        if col not in cols:
+            con.execute(f"ALTER TABLE incidents ADD COLUMN {col} TEXT DEFAULT {dflt}")
     con.execute(JOURNALISTS_SCHEMA)
+    jcols = {r[1] for r in con.execute("PRAGMA table_info(journalists)").fetchall()}
+    for col, dflt in [("gender", "'Unspecified'"), ("vulnerable_group", "'None / Unspecified'")]:
+        if col not in jcols:
+            con.execute(f"ALTER TABLE journalists ADD COLUMN {col} TEXT DEFAULT {dflt}")
     con.execute(ARTICLES_SCHEMA)
     names = [r[0] for r in con.execute(
         "SELECT DISTINCT victim FROM incidents WHERE victim IS NOT NULL AND victim<>''").fetchall()]
@@ -245,7 +271,8 @@ def get_journalist_by_name(con, name):
 def upsert_journalist(con, rec):
     con.execute(
         "INSERT OR REPLACE INTO journalists (id,name,age,city,state,outlet,role_title,beat,bio,"
-        "photo_filename,cpj_documented,carta_entry,carta_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "photo_filename,cpj_documented,carta_entry,carta_id,gender,vulnerable_group) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         tuple(rec.get(c, "") for c in JOURNALIST_COLUMNS))
     con.commit()
 
@@ -411,7 +438,13 @@ def new_id():
 
 
 def row_to_dict(r):
-    return {c: r[c] for c in COLUMNS}
+    d = {c: r[c] for c in COLUMNS}
+    # normalize additive columns so legacy rows read with safe defaults
+    d["target_type"] = d.get("target_type") or "Journalist"
+    d["gender"] = d.get("gender") or "Unspecified"
+    d["gender_violence"] = d.get("gender_violence") or "No"
+    d["vulnerable_group"] = d.get("vulnerable_group") or "None / Unspecified"
+    return d
 
 
 def all_records(con):
@@ -444,9 +477,11 @@ def upsert(con, rec):
     con.execute(
         """INSERT OR REPLACE INTO incidents
            (id,date,state,municipality,victim,outlet,role,type,perpetrator,
-            perpetratorDetail,status,source,notes,createdAt,updatedAt)
+            perpetratorDetail,status,source,notes,createdAt,updatedAt,
+            cpj_documented,carta_id,target_type,gender,gender_violence,vulnerable_group)
            VALUES (:id,:date,:state,:municipality,:victim,:outlet,:role,:type,
-            :perpetrator,:perpetratorDetail,:status,:source,:notes,:createdAt,:updatedAt)""",
+            :perpetrator,:perpetratorDetail,:status,:source,:notes,:createdAt,:updatedAt,
+            :cpj_documented,:carta_id,:target_type,:gender,:gender_violence,:vulnerable_group)""",
         {c: rec.get(c, "") for c in COLUMNS})
     con.commit()
 
@@ -741,6 +776,10 @@ def run_selftest():
     cols = {r[1] for r in con.execute("PRAGMA table_info(incidents)").fetchall()}
     check("incidents has cpj_documented col", "cpj_documented" in cols)
     check("incidents has carta_id col", "carta_id" in cols)
+    check("incidents has target/gender/gbv/vuln cols",
+          {"target_type", "gender", "gender_violence", "vulnerable_group"} <= cols)
+    jcols = {r[1] for r in con.execute("PRAGMA table_info(journalists)").fetchall()}
+    check("journalists has gender/vuln cols", {"gender", "vulnerable_group"} <= jcols)
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     check("journalists + articles tables exist", "journalists" in tables and "journalist_articles" in tables)
     js = con.execute("SELECT * FROM journalists").fetchall()
@@ -1058,11 +1097,36 @@ def build_gui():
                     # soft rounded color-coded pill badge instead of plain text
                     pbg, pfg = self.STATUS_PILL.get(rec["status"], (TRACK_BG, TRACK_TEXT))
                     pill = tk.Frame(cell, bg=pbg)
+                    pill._mpt_pill = True
                     lbl = tk.Label(pill, text=vals[key], font=("Segoe UI", 8, "bold"),
                                    fg=pfg, bg=pbg, anchor="w", padx=8, pady=2)
                     lbl.pack()
                     pill.pack(anchor="w", padx=(8, 0), pady=7)
                     widgets = (cell, lbl, pill)
+                elif key == "victim":
+                    # holder row so [Outlet] / [GBV] badges sit next to the name
+                    holder = tk.Frame(cell, bg=base)
+                    holder._mpt_pill = False
+                    widgets = [cell, holder]
+                    if (rec.get("target_type") or "Journalist") == "News Outlet":
+                        p = tk.Frame(holder, bg="#EDE9FE")
+                        p._mpt_pill = True
+                        tk.Label(p, text="Outlet", font=("Segoe UI", 7, "bold"),
+                                 fg="#5B21B6", bg="#EDE9FE", padx=5, pady=1).pack()
+                        p.pack(side="left", padx=(8, 2), pady=7)
+                        widgets.append(p)
+                    if (rec.get("gender_violence") or "No") != "No":
+                        p = tk.Frame(holder, bg="#FCE7F3")
+                        p._mpt_pill = True
+                        tk.Label(p, text="GBV", font=("Segoe UI", 7, "bold"),
+                                 fg="#9D174D", bg="#FCE7F3", padx=5, pady=1).pack()
+                        p.pack(side="left", padx=(2, 2), pady=7)
+                        widgets.append(p)
+                    lbl = tk.Label(holder, text=vals[key], font=font, fg=fg, bg=base,
+                                   anchor="w", justify="left", padx=6, pady=7)
+                    lbl.pack(side="left", fill="both", expand=True)
+                    widgets.append(lbl)
+                    widgets = tuple(widgets)
                 else:
                     lbl = tk.Label(cell, text=vals[key], font=font, fg=fg, bg=base,
                                    anchor="w", justify="left", padx=10, pady=7)
@@ -1096,8 +1160,11 @@ def build_gui():
                 row.configure(bg=bg)
                 for cell, lbl in cells:
                     cell.configure(bg=bg)
-                    if lbl.master is cell:   # status pills keep their badge colors
+                    m = lbl.master
+                    if m is cell:
                         lbl.configure(bg=bg)
+                    elif not getattr(m, "_mpt_pill", False):
+                        m.configure(bg=bg)   # victim holder frame; pill badges keep their colors
             if self.on_select:
                 self.on_select(rid)
 
@@ -1208,7 +1275,11 @@ def build_gui():
             self.j = get_journalist(self.con, jid)
             self.configure(fg_color=PAGE_BG)
             apply_icon(self)
-            self.title("Case File — " + (self.j["name"] or ""))
+            # outlet-targeted rows open an outlet-tailored dossier
+            incs0 = incidents_for_journalist(self.con, self.j["name"])
+            self.is_outlet = bool(incs0) and all(
+                (r.get("target_type") or "Journalist") == "News Outlet" for r in incs0)
+            self.title(("Outlet Case File — " if self.is_outlet else "Case File — ") + (self.j["name"] or ""))
             self.geometry("960x820")
             self.minsize(800, 600)
             # no .resizable()/.transient() here - see open_case_file_by_name note
@@ -1315,6 +1386,8 @@ def build_gui():
             specs = [("Name", "name", "entry", ""), ("Age / Birth Year", "age", "entry", ""),
                      ("City", "city", "entry", ""), ("State", "state", "combo", STATES),
                      ("Outlet", "outlet", "entry", ""), ("Role", "role_title", "combo", ROLES),
+                     ("Gender", "gender", "combo", GENDERS),
+                     ("Vulnerable group", "vulnerable_group", "combo", VULN_GROUPS),
                      ("Beat", "beat", "combo", BEATS)]
             for i, (label, key, kind, values) in enumerate(specs):
                 r, c = divmod(i, 2)
@@ -1429,7 +1502,11 @@ def build_gui():
                 meta = (f"{r['municipality'] or '—'}, {r['state']}  ·  Perpetrator: {r['perpetrator'] or '—'}"
                         + (f" ({r['perpetratorDetail']})" if r["perpetratorDetail"] else "")
                         + f"  ·  Status: {r['status']}  ·  CPJ: {r['cpj_documented'] or 'Pending'}"
-                        + (f"  ·  CARTA: {r['carta_id']}" if r["carta_id"] else ""))
+                        + (f"  ·  CARTA: {r['carta_id']}" if r["carta_id"] else "")
+                        + f"  ·  Target: {r.get('target_type') or 'Journalist'}"
+                        + (f"  ·  Gender: {r.get('gender')}" if (r.get('gender') or 'Unspecified') != 'Unspecified' else "")
+                        + (f"  ·  GBV: {r.get('gender_violence')}" if (r.get('gender_violence') or 'No') != 'No' else "")
+                        + (f"  ·  Group: {r.get('vulnerable_group')}" if (r.get('vulnerable_group') or 'None / Unspecified') != 'None / Unspecified' else ""))
                 ctk.CTkLabel(body, text=meta, anchor="w", wraplength=700).pack(anchor="w", pady=(2, 0))
                 if r["notes"]:
                     ctk.CTkLabel(body, text=r["notes"], anchor="w", wraplength=700,
@@ -1863,6 +1940,8 @@ def build_gui():
             form._mpt_role = "card"
             form.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
+            self.f_labels = {}
+
             def field(key, label, widget):
                 l = ctk.CTkLabel(form, text=label, text_color=THEME["muted"], anchor="w", wraplength=230,
                                  font=ctk.CTkFont(size=11, weight="bold"))
@@ -1870,6 +1949,7 @@ def build_gui():
                 l.pack(anchor="w", padx=6, pady=(8, 2))
                 widget.pack(fill="x", padx=6, pady=(0, 2))
                 self.f[key] = widget
+                self.f_labels[key] = l
 
             e = lambda ph="": ctk.CTkEntry(form, placeholder_text=ph)
             field("date", "Date (YYYY-MM-DD) *", e("2024-05-01"))
@@ -1877,9 +1957,24 @@ def build_gui():
             cbo_state.set("")
             field("state", "State *", cbo_state)
             field("municipality", "Municipality / city", e("e.g. Veracruz, Tijuana, Chilpancingo"))
+            # target type drives the conditional fields below
+            cbo_target = ctk.CTkComboBox(form, values=TARGET_TYPES,
+                                         command=lambda _v: self._update_target_fields())
+            cbo_target.set("Journalist")
+            field("target_type", "Target type *", cbo_target)
             field("victim", "Journalist / media worker *", e("Full name"))
             field("outlet", "Media outlet", e("e.g. Diario de Veracruz, freelance"))
             field("role", "Role", e("e.g. reporter, photographer, editor, fixer"))
+            cbo_gender = ctk.CTkComboBox(form, values=GENDERS,
+                                         command=lambda _v: self._update_target_fields())
+            cbo_gender.set("Unspecified")
+            field("gender", "Gender", cbo_gender)
+            cbo_gbv = ctk.CTkComboBox(form, values=GBV_OPTIONS)
+            cbo_gbv.set("No")
+            field("gender_violence", "Gender-based violence involved?", cbo_gbv)
+            cbo_vuln = ctk.CTkComboBox(form, values=VULN_GROUPS)
+            cbo_vuln.set(VULN_GROUPS[0])
+            field("vulnerable_group", "Vulnerable group", cbo_vuln)
             cbo_type = ctk.CTkComboBox(form, values=ATTACK_TYPES)
             cbo_type.set("")
             field("type", "Type of attack *", cbo_type)
@@ -1901,6 +1996,7 @@ def build_gui():
             nl.pack(anchor="w", padx=6, pady=(8, 2))
             self.f["notes"] = ctk.CTkTextbox(form, height=90)
             self.f["notes"].pack(fill="x", padx=6, pady=(0, 2))
+            self._update_target_fields()   # set initial conditional visibility
 
             btnrow = ctk.CTkFrame(form_outer, fg_color="transparent")
             btnrow.pack(fill="x", padx=10, pady=10)
@@ -1930,9 +2026,12 @@ def build_gui():
             self.f_type = ctk.CTkComboBox(filt, values=["All types"] + ATTACK_TYPES, width=200, command=lambda _v: self.refresh_table())
             self.f_type.set("All types")
             self.f_type.pack(side="left", padx=(0, 8))
+            self.f_group = ctk.CTkComboBox(filt, values=GROUP_FILTERS, width=200, command=lambda _v: self.refresh_table())
+            self.f_group.set(GROUP_FILTERS[0])
+            self.f_group.pack(side="left", padx=(0, 8))
             clear_btn = make_secondary_btn(filt, "Clear", width=70, command=self.clear_filters)
             clear_btn.pack(side="left")
-            self.small += [self.q, self.f_year, self.f_state, self.f_type, clear_btn]
+            self.small += [self.q, self.f_year, self.f_state, self.f_type, self.f_group, clear_btn]
 
             self.table = RecordTable(right, on_double=self.edit_record_by_id,
                                      on_select=lambda rid: self.update_selection_buttons(),
@@ -2043,7 +2142,8 @@ def build_gui():
                     sub.pack(side="top", fill="x", padx=4, pady=(2, 2))
                     self.gaps_mode = ctk.CTkComboBox(
                         sub, values=["Verification & CPJ/CARTA Gaps", "Vulnerability by Beat",
-                                     "Vulnerability by Role"], width=260,
+                                     "Vulnerability by Role", "Gender & GBV breakdown",
+                                     "Vulnerable groups & target types"], width=260,
                         command=lambda _v: self._draw_gaps(self._ov_rows))
                     self.gaps_mode.set("Verification & CPJ/CARTA Gaps")
                     self.gaps_mode.pack(side="left", padx=4)
@@ -2454,6 +2554,73 @@ def build_gui():
                 self._style_ax(ax2, grid_axis="x")
                 fig.suptitle("Verification & documentation gaps (top 10 states)", fontsize=12, color=INK)
                 fig.subplots_adjust(left=0.16, right=0.98, top=0.86, bottom=0.14, wspace=0.55)
+            elif mode == "Gender & GBV breakdown":
+                ax = fig.add_subplot(111)
+                genders = GENDERS
+                total = [sum(1 for r in rows if (r.get("gender") or "Unspecified") == g) for g in genders]
+                gbv = [sum(1 for r in rows if (r.get("gender") or "Unspecified") == g
+                           and (r.get("gender_violence") or "No") != "No") for g in genders]
+                y = list(range(len(genders)))
+                if not rows:
+                    ax.text(0.5, 0.5, "No data for the selected filters", ha="center", va="center")
+                    ax.axis("off")
+                else:
+                    ax.barh(y, total, color="#B8334A", label="All incidents")
+                    ax.barh(y, gbv, color="#580C1F", label="Gender-based violence involved")
+                    for i, t in enumerate(total):
+                        ax.text(t + 0.08, i, str(t), va="center", fontsize=9, color=CH["cell_text"])
+                    ax.set_yticks(y)
+                    ax.set_yticklabels(genders, fontsize=9)
+                    ax.invert_yaxis()
+                    ax.xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+                    ax.set_xlabel("Cases", color=CH["tick"])
+                    ax.set_title(f"Incidents by gender, GBV highlighted (n={len(rows)})", color=CH["text"])
+                    ax.legend(fontsize=8, loc="lower right")
+                    self._style_ax(ax, grid_axis="x")
+                fig.subplots_adjust(left=0.16, right=0.96, top=0.90, bottom=0.12)
+            elif mode == "Vulnerable groups & target types":
+                ax1 = fig.add_subplot(121)
+                ax2 = fig.add_subplot(122)
+                if not rows:
+                    for ax in (ax1, ax2):
+                        ax.text(0.5, 0.5, "No data for the selected filters", ha="center", va="center")
+                        ax.axis("off")
+                else:
+                    tt = {}
+                    for r in rows:
+                        k = r.get("target_type") or "Journalist"
+                        tt[k] = tt.get(k, 0) + 1
+                    items = sorted(tt.items(), key=lambda kv: (-kv[1], kv[0]))
+                    labs = [k for k, _ in items][::-1]
+                    vals = [v for _, v in items][::-1]
+                    ax1.barh(labs, vals, color="#7A1228")
+                    for i, v in enumerate(vals):
+                        ax1.text(v + 0.08, i, str(v), va="center", fontsize=9, color=CH["cell_text"])
+                    ax1.set_title("Attacks by target type", fontsize=10, color=CH["text"])
+                    ax1.set_xlabel("Cases", color=CH["tick"])
+                    ax1.xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+                    self._style_ax(ax1, grid_axis="x")
+                    vg = {}
+                    for r in rows:
+                        if (r.get("target_type") or "Journalist") == "News Outlet":
+                            k = "News Outlet (target)"
+                        else:
+                            k = r.get("vulnerable_group") or "None / Unspecified"
+                            if k == "None / Unspecified":
+                                continue
+                        vg[k] = vg.get(k, 0) + 1
+                    items2 = sorted(vg.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+                    labs2 = [k for k, _ in items2][::-1] or ["—"]
+                    vals2 = [v for _, v in items2][::-1] or [0]
+                    ax2.barh(labs2, vals2, color="#9E1B32")
+                    for i, v in enumerate(vals2):
+                        ax2.text(v + 0.08, i, str(v), va="center", fontsize=9, color=CH["cell_text"])
+                    ax2.set_title("Vulnerable groups & outlet targets", fontsize=10, color=CH["text"])
+                    ax2.set_xlabel("Cases", color=CH["tick"])
+                    ax2.xaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+                    self._style_ax(ax2, grid_axis="x")
+                fig.suptitle(f"Vulnerable groups & target types (n={len(rows)})", fontsize=12, color=CH["text"])
+                fig.subplots_adjust(left=0.20, right=0.97, top=0.86, bottom=0.12, wspace=0.75)
             else:
                 ax = fig.add_subplot(111)
                 jrows = self.con.execute("SELECT * FROM journalists").fetchall()
@@ -2496,11 +2663,37 @@ def build_gui():
             messagebox.showinfo("Chart saved", "Saved 300-DPI PNG to:\n" + path)
 
         # ----- form logic -----
+        def _update_target_fields(self):
+            """Conditional sidebar fields: News Outlet target hides person-only
+            fields; the GBV dropdown appears only for Female / Non-binary journalists."""
+            is_outlet = self.f["target_type"].get() == "News Outlet"
+            gender = self.f["gender"].get()
+            show_person = not is_outlet
+            show_gbv = show_person and gender in ("Female", "Non-binary")
+            self.f_labels["victim"].configure(
+                text="News outlet name *" if is_outlet else "Journalist / media worker *")
+            anchor = self.f_labels["type"]
+            for key in ("role", "gender", "vulnerable_group"):
+                if show_person:
+                    self.f_labels[key].pack(anchor="w", padx=6, pady=(8, 2), before=anchor)
+                    self.f[key].pack(fill="x", padx=6, pady=(0, 2), before=anchor)
+                else:
+                    self.f_labels[key].pack_forget()
+                    self.f[key].pack_forget()
+            if show_gbv:
+                self.f_labels["gender_violence"].pack(anchor="w", padx=6, pady=(8, 2), before=anchor)
+                self.f["gender_violence"].pack(fill="x", padx=6, pady=(0, 2), before=anchor)
+            else:
+                self.f_labels["gender_violence"].pack_forget()
+                self.f["gender_violence"].pack_forget()
+
         def read_form(self):
             g = lambda k: (self.f[k].get("1.0", "end").strip() if isinstance(self.f[k], ctk.CTkTextbox)
                            else self.f[k].get().strip())
             perp = g("perpetrator")
-            return {
+            target = g("target_type") or "Journalist"
+            gender = g("gender") or "Unspecified"
+            rec = {
                 "id": self.editing_id or new_id(),
                 "date": g("date"),
                 "state": g("state"),
@@ -2518,7 +2711,17 @@ def build_gui():
                 "notes": g("notes"),
                 "createdAt": "",
                 "updatedAt": datetime.now().isoformat(),
+                "target_type": target,
+                "gender": gender,
+                "gender_violence": g("gender_violence") if gender in ("Female", "Non-binary") else "No",
+                "vulnerable_group": g("vulnerable_group") or "None / Unspecified",
             }
+            if target == "News Outlet":
+                # outlet-targeted attacks carry safe defaults for person-only fields
+                rec["gender"] = "Unspecified"
+                rec["gender_violence"] = "No"
+                rec["vulnerable_group"] = "None / Unspecified"
+            return rec
 
         def reset_form(self):
             self.editing_id = None
@@ -2526,11 +2729,12 @@ def build_gui():
                 if isinstance(w, ctk.CTkTextbox):
                     w.delete("1.0", "end")
                 elif isinstance(w, ctk.CTkComboBox):
-                    w.set("(none)" if k == "perpetrator" else
-                          ("Unconfirmed" if k == "status" else
-                           ("Pending" if k == "cpj_documented" else "")))
+                    w.set({"perpetrator": "(none)", "status": "Unconfirmed", "cpj_documented": "Pending",
+                           "target_type": "Journalist", "gender": "Unspecified",
+                           "gender_violence": "No", "vulnerable_group": VULN_GROUPS[0]}.get(k, ""))
                 else:
                     w.delete(0, "end")
+            self._update_target_fields()
             self.form_title.configure(text="Add an incident")
             self.save_btn.configure(text="Save incident")
             self.cancel_btn.pack_forget()
@@ -2563,7 +2767,11 @@ def build_gui():
                     "perpetratorDetail": rec["perpetratorDetail"], "status": rec["status"] or "Unconfirmed",
                     "cpj_documented": rec.get("cpj_documented") or "Pending",
                     "carta_id": rec.get("carta_id") or "",
-                    "source": rec["source"]}
+                    "source": rec["source"],
+                    "target_type": rec.get("target_type") or "Journalist",
+                    "gender": rec.get("gender") or "Unspecified",
+                    "gender_violence": rec.get("gender_violence") or "No",
+                    "vulnerable_group": rec.get("vulnerable_group") or VULN_GROUPS[0]}
             for k, v in vals.items():
                 w = self.f[k]
                 if isinstance(w, ctk.CTkComboBox):
@@ -2573,6 +2781,7 @@ def build_gui():
                     w.insert(0, v)
             self.f["notes"].delete("1.0", "end")
             self.f["notes"].insert("1.0", rec["notes"])
+            self._update_target_fields()
             self.form_title.configure(text="Edit incident")
             self.save_btn.configure(text="Save changes")
             self.cancel_btn.pack(side="left", padx=8)
@@ -2676,6 +2885,7 @@ def build_gui():
             self.f_year.set("All years")
             self.f_state.set("All states")
             self.f_type.set("All types")
+            self.f_group.set(GROUP_FILTERS[0])
             self.refresh_table()
 
         # ----- export / import / samples -----
@@ -2746,6 +2956,16 @@ def build_gui():
             state = "" if self.f_state.get() == "All states" else self.f_state.get()
             type_ = "" if self.f_type.get() == "All types" else self.f_type.get()
             rows = list_records(self.con, search=search, year=year, state=state, type_=type_)
+            # Group / Target filter (applied on top of the SQL filters)
+            group = self.f_group.get()
+            if group == "News Outlets only":
+                rows = [r for r in rows if (r.get("target_type") or "Journalist") == "News Outlet"]
+            elif group == "Female journalists":
+                rows = [r for r in rows if (r.get("gender") or "Unspecified") == "Female"]
+            elif group == "Gender-based violence":
+                rows = [r for r in rows if (r.get("gender_violence") or "No") != "No"]
+            elif group in VULN_GROUPS:
+                rows = [r for r in rows if (r.get("vulnerable_group") or "None / Unspecified") == group]
             key = self.sort_key or "date"
             asc = self.sort_asc if self.sort_key else False  # default: date descending
             rows.sort(key=lambda r: str(r.get(key) or "").lower(), reverse=not asc)
