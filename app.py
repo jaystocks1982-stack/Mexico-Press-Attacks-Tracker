@@ -878,6 +878,13 @@ def build_gui():
     ROW_ALT = THEME["sub"]; ROW_SEL = THEME["row_sel"]; GRID_LINE = THEME["grid"]
     ACCENT = THEME["kill"]
     CH = THEME["chart"]
+    def T2(key):
+        """(light_hex, dark_hex) tuple from the two theme tables - CTk widgets
+        created with these update automatically on set_appearance_mode()."""
+        return (LIGHT[key], DARK[key])
+    DP2 = {k: (LIGHT["doc_pills"][k], DARK["doc_pills"][k]) for k in LIGHT["doc_pills"]}
+    BK2 = ((LIGHT["badge_kill"][0], DARK["badge_kill"][0]), (LIGHT["badge_kill"][1], DARK["badge_kill"][1]))
+    BW2 = ((LIGHT["badge_warn"][0], DARK["badge_warn"][0]), (LIGHT["badge_warn"][1], DARK["badge_warn"][1]))
 
     def apply_icon(win):
         """Set the custom .ico on a window; re-applied after 200ms because
@@ -902,8 +909,8 @@ def build_gui():
     PRIMARY_BLUE_HOVER = PRIMARY_HOVER
 
     def make_secondary_btn(master, text, command=None, **kw):
-        opts = dict(fg_color=THEME["card"], hover_color=THEME["sec_hover"], text_color=THEME["ink_soft"],
-                    text_color_disabled=THEME["sec_disabled_text"], border_color=THEME["sec_border"],
+        opts = dict(fg_color=T2("card"), hover_color=T2("sec_hover"), text_color=T2("ink_soft"),
+                    text_color_disabled=T2("sec_disabled_text"), border_color=T2("sec_border"),
                     border_width=1)
         opts.update(kw)
         btn = ctk.CTkButton(master, text=text, command=command, **opts)
@@ -924,15 +931,15 @@ def build_gui():
         """Disabled buttons get a legible muted style in the active theme, never pale text."""
         if enabled:
             if getattr(btn, "_mpt_role", None) == "primary":
-                btn.configure(state="normal", fg_color=THEME["pill"], hover_color=THEME["pill_hover"],
-                              text_color="#FFFFFF", border_color=THEME["pill"])
+                btn.configure(state="normal", fg_color=T2("pill"), hover_color=T2("pill_hover"),
+                              text_color="#FFFFFF", border_color=T2("pill"))
             else:
-                btn.configure(state="normal", fg_color=THEME["card"],
-                              hover_color=THEME["sec_hover"], text_color=THEME["ink_soft"],
-                              border_color=THEME["sec_border"])
+                btn.configure(state="normal", fg_color=T2("card"),
+                              hover_color=T2("sec_hover"), text_color=T2("ink_soft"),
+                              border_color=T2("sec_border"))
         else:
-            btn.configure(state="disabled", fg_color=THEME["sec_disabled_bg"],
-                          text_color=THEME["sec_disabled_text"])
+            btn.configure(state="disabled", fg_color=T2("sec_disabled_bg"),
+                          text_color=T2("sec_disabled_text"))
 
     def apply_theme_to(win):
         """Walk a widget tree and re-color every role-tagged widget in the active
@@ -943,38 +950,38 @@ def build_gui():
             role = getattr(w, "_mpt_role", None)
             if isinstance(w, (ctk.CTkFrame, ctk.CTkScrollableFrame)):
                 if role == "card":
-                    w.configure(fg_color=THEME["card"], border_color=THEME["border"])
+                    w.configure(fg_color=T2("card"), border_color=T2("border"))
                 elif role == "track":
-                    w.configure(fg_color=THEME["track"])
+                    w.configure(fg_color=T2("track"))
                 elif role == "sub":
-                    w.configure(fg_color=THEME["sub"])
+                    w.configure(fg_color=T2("sub"))
                 elif role == "pagebg":
-                    w.configure(fg_color=THEME["page"])
+                    w.configure(fg_color=T2("page"))
                 elif role == "portrait":
-                    w.configure(fg_color=THEME["portrait_bg"])
+                    w.configure(fg_color=T2("portrait_bg"))
                 # untagged frames keep their explicit color (banners stay #111827)
             elif isinstance(w, ctk.CTkLabel):
                 if role == "ink":
-                    w.configure(text_color=THEME["ink"])
+                    w.configure(text_color=T2("ink"))
                 elif role == "muted":
-                    w.configure(text_color=THEME["muted"])
+                    w.configure(text_color=T2("muted"))
                 elif role == "soft":
-                    w.configure(text_color=THEME["ink_soft"])
+                    w.configure(text_color=T2("ink_soft"))
             elif isinstance(w, ctk.CTkButton):
                 if role == "primary":
-                    w.configure(fg_color=THEME["pill"], hover_color=THEME["pill_hover"],
-                                text_color="#FFFFFF", border_color=THEME["pill"])
+                    w.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"),
+                                text_color="#FFFFFF", border_color=T2("pill"))
                 elif role == "secondary":
                     if str(w.cget("state")) == "disabled":
-                        w.configure(fg_color=THEME["sec_disabled_bg"],
-                                    text_color=THEME["sec_disabled_text"])
+                        w.configure(fg_color=T2("sec_disabled_bg"),
+                                    text_color=T2("sec_disabled_text"))
                     else:
-                        w.configure(fg_color=THEME["card"], hover_color=THEME["sec_hover"],
-                                    text_color=THEME["ink_soft"], border_color=THEME["sec_border"])
+                        w.configure(fg_color=T2("card"), hover_color=T2("sec_hover"),
+                                    text_color=T2("ink_soft"), border_color=T2("sec_border"))
             elif isinstance(w, ctk.CTkCheckBox):
-                w.configure(fg_color=THEME["pill"], hover_color=THEME["pill_hover"])
+                w.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"))
             elif isinstance(w, ctk.CTkSwitch):
-                w.configure(progress_color=THEME["pill"])
+                w.configure(progress_color=T2("pill"))
             for c in w.winfo_children():
                 walk(c)
         walk(win)
@@ -1009,8 +1016,8 @@ def build_gui():
         ROW_HEIGHT = 38  # px per row (font line + vertical padding)
 
         def __init__(self, master, on_double=None, on_select=None, on_header=None, on_victim=None):
-            super().__init__(master, fg_color=THEME["card"], corner_radius=10,
-                             border_width=1, border_color=THEME["border"])
+            super().__init__(master, fg_color=T2("card"), corner_radius=10,
+                             border_width=1, border_color=T2("border"))
             # theme colors resolved per-instance so a live theme switch can re-apply them
             self.BG_HEAD = THEME["card"]
             self.BG_ODD = THEME["card"]
@@ -1164,6 +1171,7 @@ def build_gui():
                     lbl = tk.Label(holder, text=name,
                                    font=font, fg=(ACCENT if rec["type"] == "Killing" else THEME["ink"]),
                                    bg=base, anchor="w", justify="left", padx=6, pady=7)
+                    lbl._mpt_kill = (rec["type"] == "Killing")
                     lbl.pack(side="left", fill="both", expand=True)
                     widgets.append(lbl)
                     widgets = tuple(widgets)
@@ -1212,14 +1220,15 @@ def build_gui():
             return self.selected
 
         def apply_theme(self):
-            """Re-color the whole table in place after a live theme switch."""
+            """Re-color the whole table in place after a live theme switch -
+            no row destruction/recreation, just bg swaps on existing widgets."""
             self.BG_HEAD = THEME["card"]
             self.BG_ODD = THEME["card"]
             self.BG_EVEN = THEME["sub"]
             self.BG_SEL = THEME["row_sel"]
             self.GRID = THEME["grid"]
             self.STATUS_PILL = dict(THEME["status_pills"])
-            self.configure(fg_color=THEME["card"], border_color=THEME["border"])
+            self.configure(fg_color=T2("card"), border_color=T2("border"))
             self.header.configure(bg=self.BG_HEAD)
             self.head_line.configure(bg=THEME["spine"])
             for lbl in self.head_lbls.values():
@@ -1227,7 +1236,26 @@ def build_gui():
             self.body.configure(bg=THEME["card"])
             self.canvas.configure(bg=THEME["card"])
             self.inner.configure(bg=THEME["card"])
-            # existing rows/separators recolored by refresh_table() right after this
+            for i, (r, (row, cells, sep, _base)) in enumerate(self.rows.items()):
+                bg = self.BG_SEL if r == self.selected else (self.BG_ODD if i % 2 else self.BG_EVEN)
+                row.configure(bg=bg)
+                sep.configure(bg=self.GRID)
+                for cell, lbl in cells:
+                    cell.configure(bg=bg)
+                    m = lbl.master
+                    if m is cell:
+                        lbl.configure(bg=bg)
+                    elif not getattr(m, "_mpt_pill", False):
+                        m.configure(bg=bg)   # victim holder; pill badges recolored below
+                # tk widgets can't use (light,dark) tuples: recolor badges + name fg
+                status_cell, status_lbl = cells[5]
+                pill = status_lbl.master
+                if getattr(pill, "_mpt_pill", False):
+                    pbg, pfg = self.STATUS_PILL.get(status_lbl.cget("text"), (T2("track"), T2("track_text")))
+                    pill.configure(bg=pbg)
+                    status_lbl.configure(bg=pbg, fg=pfg)
+                victim_lbl = cells[1][1]
+                victim_lbl.configure(fg=(ACCENT if getattr(victim_lbl, "_mpt_kill", False) else THEME["ink"]))
 
     class PillTabs(ctk.CTkFrame):
         """Borderless pill-button tab group. Replaces CTkTabview/CTkSegmentedButton,
@@ -1241,7 +1269,7 @@ def build_gui():
             self.current = None
             self._btns = {}
             self._pages = {}
-            self.bar = ctk.CTkFrame(self, fg_color=THEME["track"], corner_radius=8, border_width=0)
+            self.bar = ctk.CTkFrame(self, fg_color=T2("track"), corner_radius=8, border_width=0)
             self.bar._mpt_role = "track"
             self.bar.pack(anchor="center", pady=(0, 6))
             self.body = ctk.CTkFrame(self, fg_color="transparent")
@@ -1280,12 +1308,12 @@ def build_gui():
         def _style(self):
             for n, btn in self._btns.items():
                 if n == self.current:
-                    btn.configure(fg_color=THEME["pill"], hover_color=THEME["pill_hover"], text_color="#FFFFFF")
+                    btn.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"), text_color="#FFFFFF")
                 else:
-                    btn.configure(fg_color="transparent", hover_color=THEME["border"], text_color=THEME["track_text"])
+                    btn.configure(fg_color="transparent", hover_color=T2("border"), text_color=T2("track_text"))
 
         def apply_theme(self):
-            self.bar.configure(fg_color=THEME["track"])
+            self.bar.configure(fg_color=T2("track"))
             self._style()
 
     ROLES = ["Reporter", "Editor", "Founder", "Owner", "Photojournalist", "Columnist",
@@ -1341,7 +1369,7 @@ def build_gui():
             self._refresh_banner()
 
             # ---- sticky bottom action bar ----
-            bar = ctk.CTkFrame(self, fg_color=THEME["card"], corner_radius=0, height=52)
+            bar = ctk.CTkFrame(self, fg_color=T2("card"), corner_radius=0, height=52)
             bar._mpt_role = "card"
             bar.pack(side="bottom", fill="x")
             bar.pack_propagate(False)
@@ -1353,7 +1381,7 @@ def build_gui():
             make_secondary_btn(bar, "Close", height=30, command=self.destroy).pack(side="right", padx=12, pady=10)
 
             # ---- scrollable body ----
-            scroll = ctk.CTkScrollableFrame(self, fg_color=THEME["page"])
+            scroll = ctk.CTkScrollableFrame(self, fg_color=T2("page"))
             scroll._mpt_role = "pagebg"
             scroll.pack(side="top", fill="both", expand=True, padx=12, pady=12)
             self._build_upper(scroll)
@@ -1362,15 +1390,14 @@ def build_gui():
             self.load_photo()
 
         def _card(self, parent):
-            c = ctk.CTkFrame(parent, fg_color=THEME["card"], corner_radius=10,
-                             border_width=1, border_color=THEME["border"])
+            c = ctk.CTkFrame(parent, fg_color=T2("card"), corner_radius=10,
+                             border_width=1, border_color=T2("border"))
             c._mpt_role = "card"
             return c
 
         def _pill(self, parent, text):
             val = text.split(": ", 1)[-1]
-            colors = dict(THEME["doc_pills"])
-            bg, fg = colors.get(val, (THEME["border"], THEME["track_text"]))
+            bg, fg = DP2.get(val, (T2("border"), T2("track_text")))
             p = ctk.CTkFrame(parent, fg_color=bg, corner_radius=999, height=24)
             ctk.CTkLabel(p, text=text, text_color=fg,
                          font=ctk.CTkFont(size=10, weight="bold")).pack(padx=10, pady=2)
@@ -1393,7 +1420,7 @@ def build_gui():
             left.pack(side="left", fill="y", padx=(0, 8))
             ctk.CTkLabel(left, text="Portrait & Documentation",
                          font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
-            self.portrait_box = ctk.CTkFrame(left, width=160, height=190, fg_color=THEME["portrait_bg"], corner_radius=8)
+            self.portrait_box = ctk.CTkFrame(left, width=160, height=190, fg_color=T2("portrait_bg"), corner_radius=8)
             self.portrait_box._mpt_role = "portrait"
             self.portrait_box.pack(padx=12, pady=4)
             self.portrait_box.pack_propagate(False)
@@ -1520,11 +1547,11 @@ def build_gui():
                 ctk.CTkLabel(self.tl_inner, text="No incidents recorded for this journalist yet.",
                              anchor="w").pack(anchor="w", pady=4)
             for r in incs:
-                sub = ctk.CTkFrame(self.tl_inner, fg_color=THEME["sub"], corner_radius=8)
+                sub = ctk.CTkFrame(self.tl_inner, fg_color=T2("sub"), corner_radius=8)
                 sub._mpt_role = "sub"
                 sub.pack(fill="x", pady=4)
                 killing = r["type"] == "Killing"
-                bbg, bfg = THEME["badge_kill"] if killing else THEME["badge_warn"]
+                bbg, bfg = BK2 if killing else BW2
                 accent = ctk.CTkFrame(sub, width=6, corner_radius=3,
                                       fg_color="#991B1B" if killing else "#F59E0B")
                 accent.pack(side="left", fill="y", padx=(4, 0), pady=4)
@@ -1581,11 +1608,11 @@ def build_gui():
             if not arts:
                 ctk.CTkLabel(self.art_inner, text="No articles linked yet.", anchor="w").pack(anchor="w", pady=4)
             for a in arts:
-                row = ctk.CTkFrame(self.art_inner, fg_color=THEME["sub"], corner_radius=8)
+                row = ctk.CTkFrame(self.art_inner, fg_color=T2("sub"), corner_radius=8)
                 row._mpt_role = "sub"
                 row.pack(fill="x", pady=3)
                 tag = ctk.CTkLabel(row, text=f"[{a['outlet_name'] or '—'}]", anchor="w",
-                                   font=ctk.CTkFont(size=10, weight="bold"), text_color=THEME["ink_soft"])
+                                   font=ctk.CTkFont(size=10, weight="bold"), text_color=T2("ink_soft"))
                 tag._mpt_role = "soft"
                 tag.pack(side="left", padx=(8, 4), pady=6)
                 link = tk.Label(row, text=a["article_title"] or a["url"], fg=BURGUNDY,
@@ -1670,7 +1697,7 @@ def build_gui():
 
         def apply_theme(self):
             """Live in-place re-theme of an open dossier window."""
-            self.configure(fg_color=THEME["page"])
+            self.configure(fg_color=T2("page"))
             apply_theme_to(self)
             self._refresh_banner()      # status pills use THEME["doc_pills"]
             self.render_timeline()      # sub-cards + badges use THEME live
@@ -1696,21 +1723,21 @@ def build_gui():
             ctk.CTkLabel(banner, text="About / Credits", text_color="#FFFFFF", anchor="w",
                          font=ctk.CTkFont(size=15, weight="bold")).pack(anchor="w", padx=16, pady=(16, 0))
 
-            body = ctk.CTkScrollableFrame(self, fg_color=THEME["page"])
+            body = ctk.CTkScrollableFrame(self, fg_color=T2("page"))
             body._mpt_role = "pagebg"
             body.pack(fill="both", expand=True, padx=14, pady=12)
-            card = ctk.CTkFrame(body, fg_color=THEME["card"], corner_radius=10,
-                                border_width=1, border_color=THEME["border"])
+            card = ctk.CTkFrame(body, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
             card._mpt_role = "card"
             card.pack(fill="x")
 
             def section(title, lines):
-                t = ctk.CTkLabel(card, text=title, text_color=THEME["ink"], anchor="w",
+                t = ctk.CTkLabel(card, text=title, text_color=T2("ink"), anchor="w",
                                  font=ctk.CTkFont(size=12, weight="bold"))
                 t._mpt_role = "ink"
                 t.pack(anchor="w", padx=14, pady=(12, 4))
                 for ln in lines:
-                    l = ctk.CTkLabel(card, text=ln, text_color=THEME["ink_soft"], anchor="w",
+                    l = ctk.CTkLabel(card, text=ln, text_color=T2("ink_soft"), anchor="w",
                                      justify="left", wraplength=470, font=ctk.CTkFont(size=11))
                     l._mpt_role = "soft"
                     l.pack(anchor="w", padx=14, pady=(0, 2))
@@ -1735,7 +1762,7 @@ def build_gui():
             make_secondary_btn(bar, "Close", height=28, command=self.destroy).pack(side="right", padx=12, pady=10)
 
         def apply_theme(self):
-            self.configure(fg_color=THEME["page"])
+            self.configure(fg_color=T2("page"))
             apply_theme_to(self)
 
     class App(ctk.CTk):
@@ -1806,29 +1833,32 @@ def build_gui():
                 pass
 
         def _apply_theme(self):
-            """Re-color the entire main window in place for the active THEME."""
-            self.configure(fg_color=THEME["page"])
-            apply_theme_to(self)                 # role-tagged CTk widgets
-            # swap the cached per-mode header flag variant in place
+            """Re-color the entire main window in place for the active THEME.
+            No widget destruction: role-tagged CTk widgets get bg/text swaps,
+            the table recolors existing rows, the flag image is swapped from
+            memory, and charts are only redrawn if the Overview tab is visible."""
+            self.configure(fg_color=T2("page"))
+            # CTk widgets were created with (light, dark) tuples, so
+            # set_appearance_mode() above already re-themed them in one pass -
+            # no per-widget walk needed here.
+            # swap the cached in-memory header flag variant (zero Pillow work)
             fl = getattr(self, "_flag_lbl", None)
             if fl is not None and getattr(self, "_flag_imgs", None):
-                m = THEME_MODE[0]
-                if m not in self._flag_imgs:
-                    from customtkinter import CTkImage
-                    self._flag_imgs[m] = CTkImage(light_image=render_header_flag(m), size=(520, 64))
-                fl.configure(image=self._flag_imgs[m])
+                fl.configure(image=self._flag_imgs[THEME_MODE[0]])
             self.tabs.apply_theme()              # Records | Overview pill track
             self.ov_tabs.apply_theme()           # 7 chart-tab pill track
-            self.table.apply_theme()             # table frame + header
-            self.refresh_table()                 # rebuild rows, pills, gridlines
-            self.update_selection_buttons()
-            # overview chart surfaces + live redraw of all 7 charts
+            self.table.apply_theme()             # table frame + header + existing rows
+            # overview chart surfaces recolored cheaply; redraw only if visible
             ch = THEME["chart"]
             for name, fig in self.figs.items():
                 fig.patch.set_facecolor(ch["fig"])
                 self.canvases[name].get_tk_widget().configure(bg=ch["fig"])
                 self.ov_toolbars[name].configure(bg=ch["fig"])
-            self.refresh_overview()
+            if self.tabs.get() == "Overview" and getattr(self, "_ov_ready", False):
+                self._chart_theme_dirty = False
+                self.refresh_overview()         # redraw now - user is looking at it
+            else:
+                self._chart_theme_dirty = True  # lazy: redraw on first Overview click
             # open dossier / about windows follow live
             for w in list(self.case_windows.values()):
                 if w.winfo_exists():
@@ -1849,7 +1879,8 @@ def build_gui():
             THEME_MODE[0] = new_mode
             THEME.clear()
             THEME.update(THEMES[new_mode])
-            save_ui_mode(new_mode)
+            # disk I/O off the UI thread - never blocks the visual transition
+            threading.Thread(target=save_ui_mode, args=(new_mode,), daemon=True).start()
             ctk.set_appearance_mode(new_mode)    # entries/dropdowns/labels tuples
             # re-bind the build-time aliases to the new palette
             PAGE_BG = THEME["page"]; CARD_BG = THEME["card"]; CARD_BORDER = THEME["border"]
@@ -1870,8 +1901,10 @@ def build_gui():
             # theme mode next to ui_settings.json; swapped live on theme toggle.
             try:
                 from customtkinter import CTkImage
-                self._flag_imgs = {THEME_MODE[0]: CTkImage(light_image=render_header_flag(THEME_MODE[0]),
-                                                           size=(520, 64))}
+                # both variants pre-generated once (disk-cached after first render)
+                self.flag_img_dark = CTkImage(light_image=render_header_flag("dark"), size=(520, 64))
+                self.flag_img_light = CTkImage(light_image=render_header_flag("light"), size=(520, 64))
+                self._flag_imgs = {"dark": self.flag_img_dark, "light": self.flag_img_light}
                 self._flag_lbl = ctk.CTkLabel(bar, text="", image=self._flag_imgs[THEME_MODE[0]],
                                               width=520, height=64)
                 self._flag_lbl.pack(side="right")
@@ -1880,7 +1913,7 @@ def build_gui():
             # dark / light mode toggle on the right side of the header bar
             self.theme_switch = ctk.CTkSwitch(bar, text="Dark mode", command=self.toggle_theme,
                                               text_color="#E2E8F0", font=ctk.CTkFont(size=11),
-                                              progress_color=THEME["pill"])
+                                              progress_color=T2("pill"))
             if THEME_MODE[0] == "dark":
                 self.theme_switch.select()
             self.theme_switch.pack(side="right", padx=(0, 14))
@@ -1908,17 +1941,17 @@ def build_gui():
                      ("disappearances", "Disappearances", "#B45309"), ("recent12", "Last 12 months", "#334155"),
                      ("confirmed", "Confirmed", "#15803D")]
             for i, (key, caption, accent) in enumerate(cards):
-                card = ctk.CTkFrame(wrap, fg_color=THEME["card"], corner_radius=10,
-                                    border_width=1, border_color=THEME["border"])
+                card = ctk.CTkFrame(wrap, fg_color=T2("card"), corner_radius=10,
+                                    border_width=1, border_color=T2("border"))
                 card._mpt_role = "card"
                 card.grid(row=0, column=i, padx=6, sticky="ew")
                 wrap.grid_columnconfigure(i, weight=1)
                 ctk.CTkFrame(card, fg_color=accent, height=3, corner_radius=0).pack(fill="x")
                 num = ctk.CTkLabel(card, text="0", font=ctk.CTkFont(size=26, weight="bold"),
-                                   text_color=THEME["ink"])
+                                   text_color=T2("ink"))
                 num._mpt_role = "ink"
                 num.pack(pady=(8, 0))
-                cap = ctk.CTkLabel(card, text=caption, text_color=THEME["muted"],
+                cap = ctk.CTkLabel(card, text=caption, text_color=T2("muted"),
                                    font=ctk.CTkFont(size=11))
                 cap._mpt_role = "muted"
                 cap.pack(pady=(0, 10))
@@ -1928,7 +1961,7 @@ def build_gui():
         def _build_footer(self):
             foot = ctk.CTkFrame(self, fg_color="transparent")
             foot.pack(side="bottom", fill="x", padx=12, pady=(0, 4))
-            cr = ctk.CTkLabel(foot, text="© 2026 Jan-Albert Hootsen", text_color=THEME["muted"],
+            cr = ctk.CTkLabel(foot, text="© 2026 Jan-Albert Hootsen", text_color=T2("muted"),
                               font=ctk.CTkFont(size=10))
             cr._mpt_role = "muted"
             cr.pack(side="right", padx=(14, 8))   # breathing room between label and button
@@ -1964,8 +1997,8 @@ def build_gui():
             tab.grid_rowconfigure(0, weight=1)
 
             # form (left) - white editorial card
-            form_outer = ctk.CTkFrame(tab, width=310, fg_color=THEME["card"], corner_radius=10,
-                                      border_width=1, border_color=THEME["border"])
+            form_outer = ctk.CTkFrame(tab, width=310, fg_color=T2("card"), corner_radius=10,
+                                      border_width=1, border_color=T2("border"))
             form_outer._mpt_role = "card"
             form_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 10), pady=0)
             form_outer.grid_propagate(False)
@@ -1973,14 +2006,14 @@ def build_gui():
                                            font=ctk.CTkFont(size=15, weight="bold"))
             self.form_title._mpt_role = "ink"
             self.form_title.pack(anchor="w", padx=14, pady=(12, 8))
-            form = ctk.CTkScrollableFrame(form_outer, fg_color=THEME["card"])
+            form = ctk.CTkScrollableFrame(form_outer, fg_color=T2("card"))
             form._mpt_role = "card"
             form.pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
             self.f_labels = {}
 
             def field(key, label, widget):
-                l = ctk.CTkLabel(form, text=label, text_color=THEME["muted"], anchor="w", wraplength=230,
+                l = ctk.CTkLabel(form, text=label, text_color=T2("muted"), anchor="w", wraplength=230,
                                  font=ctk.CTkFont(size=11, weight="bold"))
                 l._mpt_role = "muted"
                 l.pack(anchor="w", padx=6, pady=(8, 2))
@@ -2027,7 +2060,7 @@ def build_gui():
             field("cpj_documented", "CPJ documented (this incident)", cbo_cpj)
             field("carta_id", "CARTA ID (this incident, optional)", e("e.g. CARTA-2024-001"))
             field("source", "Source (news article URL)", e("https://..."))
-            nl = ctk.CTkLabel(form, text="Notes / description", text_color=THEME["muted"], anchor="w",
+            nl = ctk.CTkLabel(form, text="Notes / description", text_color=T2("muted"), anchor="w",
                               wraplength=230, font=ctk.CTkFont(size=11, weight="bold"))
             nl._mpt_role = "muted"
             nl.pack(anchor="w", padx=6, pady=(8, 2))
@@ -2077,7 +2110,7 @@ def build_gui():
             self.table.pack(fill="both", expand=True)
 
             self.empty_lbl = ctk.CTkLabel(right, text="No records yet - add one in the form or load samples.",
-                                          text_color=THEME["muted"])
+                                          text_color=T2("muted"))
             self.empty_lbl._mpt_role = "muted"
 
             btns = ctk.CTkFrame(right, fg_color="transparent")
@@ -2149,12 +2182,13 @@ def build_gui():
             self.ov_toolbars = {}
             self._ov_rows = []
             self._ov_ready = False   # matplotlib figures built lazily on first visit
+            self._chart_theme_dirty = False
             views = ["Bar chart", "Pie / donut", "Mexico map", "Timeline", "Heatmap",
                      "Escalation", "Gaps & Roles"]
             for name in views:
                 page = self.ov_tabs.add(name)
-                page.configure(fg_color=THEME["card"], corner_radius=10,
-                               border_width=1, border_color=THEME["border"])
+                page.configure(fg_color=T2("card"), corner_radius=10,
+                               border_width=1, border_color=T2("border"))
                 page._mpt_role = "card"
                 if name == "Mexico map":
                     sub = ctk.CTkFrame(page, fg_color="transparent")
@@ -2213,9 +2247,12 @@ def build_gui():
         def _on_main_tab(self):
             if self.tabs.get() == "Overview":
                 # pill state + visible frame already swapped by PillTabs.set();
-                # force a repaint now so the tab switch feels instant, then build charts
+                # force a repaint now so the tab switch feels instant
                 self.update_idletasks()
                 self._ensure_overview()
+                if getattr(self, "_chart_theme_dirty", False):
+                    self._chart_theme_dirty = False
+                    self.refresh_overview()   # theme changed while away: redraw now
 
         def reset_ov_filters(self):
             for cbo in self.ov_filters.values():
