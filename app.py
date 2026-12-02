@@ -711,15 +711,70 @@ def load_ui_mode():
     return "dark"   # default: dark newsroom mode
 
 
-def save_ui_mode(mode):
+def load_ui_lang():
     try:
+        with open(ui_settings_path(), encoding="utf-8") as fh:
+            lang = json.load(fh).get("lang")
+            if lang in ("en", "es"):
+                return lang
+    except Exception:
+        pass
+    return "en"
+
+
+def save_ui_mode(mode):
+    _save_ui({"theme": mode})
+
+
+def save_ui_lang(lang):
+    _save_ui({"lang": lang})
+
+
+def _save_ui(patch):
+    """Merge a patch into ui_settings.json (theme/lang) without blocking the UI."""
+    try:
+        data = {}
+        try:
+            with open(ui_settings_path(), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            pass
+        data.update(patch)
         with open(ui_settings_path(), "w", encoding="utf-8") as fh:
-            json.dump({"theme": mode}, fh)
+            json.dump(data, fh)
     except Exception:
         pass
 
 
+# Bilingual (EN | ES) labels for the Overview charts
+STR = {
+    "en": {"line_total": "Incidents over time (n={n})", "line_by": "Incidents over time by {g} (n={n})",
+           "x_year": "Year", "x_month": "Month", "y_cases": "Cases",
+           "total": "Total incidents", "by_attack": "By attack type", "by_perp": "By perpetrator",
+           "m_total": "Total incidents", "m_attack": "By attack type", "m_perp": "By perpetrator",
+           "bubble_title": "Attack type × {axis} (n={n})", "bubble_by_state": "By State",
+           "bubble_by_perp": "By Perpetrator", "x_attack": "Attack type", "y_state": "State",
+           "y_perp": "Perpetrator", "size_legend": "circle area ∝ cases",
+           "no_data": "No data for the selected filters", "cases_n": "cases"},
+    "es": {"line_total": "Incidentes en el tiempo (n={n})", "line_by": "Incidentes en el tiempo por {g} (n={n})",
+           "x_year": "Año", "x_month": "Mes", "y_cases": "Casos",
+           "total": "Total de incidentes", "by_attack": "Por tipo de ataque", "by_perp": "Por perpetrador",
+           "m_total": "Total de incidentes", "m_attack": "Por tipo de ataque", "m_perp": "Por perpetrador",
+           "bubble_title": "Tipo de ataque × {axis} (n={n})", "bubble_by_state": "Por estado",
+           "bubble_by_perp": "Por perpetrador", "x_attack": "Tipo de ataque", "y_state": "Estado",
+           "y_perp": "Perpetrador", "size_legend": "área del círculo ∝ casos",
+           "no_data": "Sin datos para los filtros seleccionados", "cases_n": "casos"},
+}
+
+
+def tr(key, **kw):
+    """Translate a chart label into the active EN|ES language."""
+    s = STR[LANG_MODE[0]].get(key, STR["en"].get(key, key))
+    return s.format(**kw) if kw else s
+
+
 THEME_MODE = [load_ui_mode()]
+LANG_MODE = [load_ui_lang()]
 THEME = dict(THEMES[THEME_MODE[0]])
 
 
@@ -1291,7 +1346,7 @@ def build_gui():
 
         def add(self, name):
             btn = ctk.CTkButton(self.bar, text=name, border_width=0, corner_radius=6,
-                                width=120, height=26, command=lambda n=name: self.set(n))
+                                width=104, height=26, command=lambda n=name: self.set(n))
             btn.pack(side="left", padx=2, pady=2)
             page = ctk.CTkFrame(self.body, fg_color="transparent")
             self._btns[name] = btn
@@ -1931,6 +1986,16 @@ def build_gui():
             if THEME_MODE[0] == "dark":
                 self.theme_switch.select()
             self.theme_switch.pack(side="right", padx=(0, 14))
+            # compact EN | ES language toggle next to the theme switch
+            langbar = ctk.CTkFrame(bar, fg_color="transparent")
+            langbar.pack(side="right", padx=(0, 10))
+            self.lang_btns = {}
+            for code in ("en", "es"):
+                b = ctk.CTkButton(langbar, text=code.upper(), width=34, height=24, border_width=0,
+                                  corner_radius=6, command=lambda c=code: self.set_lang(c))
+                b.pack(side="left", padx=1)
+                self.lang_btns[code] = b
+            self._style_lang_btns()
             self.banner_title = ctk.CTkLabel(bar, text="Mexico Press Attacks Tracker", text_color="white",
                                              anchor="w", font=ctk.CTkFont(size=14, weight="bold"))
             self.banner_title.pack(anchor="w", padx=16, pady=(10, 0))
@@ -2198,7 +2263,7 @@ def build_gui():
             self._ov_ready = False   # matplotlib figures built lazily on first visit
             self._chart_theme_dirty = False
             views = ["Bar chart", "Pie / donut", "Mexico map", "Timeline", "Heatmap",
-                     "Escalation", "Gaps & Roles"]
+                     "Escalation", "Gaps & Roles", "Line graph", "Bubble chart"]
             for name in views:
                 page = self.ov_tabs.add(name)
                 page.configure(fg_color=T2("card"), corner_radius=10,
@@ -2233,6 +2298,26 @@ def build_gui():
                     self.gaps_mode.set("Verification & CPJ/CARTA Gaps")
                     self.gaps_mode.pack(side="left", padx=4)
                     self.small += [self.gaps_mode]
+                elif name == "Line graph":
+                    sub = ctk.CTkFrame(page, fg_color="transparent")
+                    sub.pack(side="top", fill="x", padx=4, pady=(2, 2))
+                    ctk.CTkLabel(sub, text="Mode:", anchor="w").pack(side="left", padx=(4, 2))
+                    self.line_mode = ctk.CTkComboBox(
+                        sub, values=[tr("m_total"), tr("m_attack"), tr("m_perp")], width=170,
+                        command=lambda _v: self._draw_line(self._ov_rows))
+                    self.line_mode.set(tr("m_total"))
+                    self.line_mode.pack(side="left", padx=4)
+                    self.small += [self.line_mode]
+                elif name == "Bubble chart":
+                    sub = ctk.CTkFrame(page, fg_color="transparent")
+                    sub.pack(side="top", fill="x", padx=4, pady=(2, 2))
+                    ctk.CTkLabel(sub, text="Y axis:", anchor="w").pack(side="left", padx=(4, 2))
+                    self.bubble_mode = ctk.CTkComboBox(
+                        sub, values=[tr("bubble_by_state"), tr("bubble_by_perp")], width=170,
+                        command=lambda _v: self._draw_bubble(self._ov_rows))
+                    self.bubble_mode.set(tr("bubble_by_state"))
+                    self.bubble_mode.pack(side="left", padx=4)
+                    self.small += [self.bubble_mode]
                 # figures/canvases/toolbars are created lazily in _ensure_overview()
 
         def _ensure_overview(self):
@@ -2257,6 +2342,33 @@ def build_gui():
                 self.ov_toolbars[name] = toolbar
             self._ov_ready = True
             self.refresh_overview()
+
+        def _style_lang_btns(self):
+            for code, b in self.lang_btns.items():
+                if code == LANG_MODE[0]:
+                    b.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"), text_color="#FFFFFF")
+                else:
+                    b.configure(fg_color="transparent", hover_color=T2("border"), text_color="#94A3B8")
+
+        def set_lang(self, code):
+            """Switch EN|ES in place: persist async, restyle the toggle, redraw charts."""
+            if code == LANG_MODE[0]:
+                return
+            LANG_MODE[0] = code
+            threading.Thread(target=save_ui_lang, args=(code,), daemon=True).start()
+            self._style_lang_btns()
+            # refresh sub-selector labels too (values are translated via tr())
+            for attr, keys in (("line_mode", ("m_total", "m_attack", "m_perp")),
+                               ("bubble_mode", ("bubble_by_state", "bubble_by_perp"))):
+                cbo = getattr(self, attr, None)
+                if cbo is None:
+                    continue
+                old_vals = list(cbo.cget("values"))
+                idx = old_vals.index(cbo.get()) if cbo.get() in old_vals else 0
+                cbo.configure(values=[tr(k) for k in keys])
+                cbo.set(tr(keys[min(idx, len(keys) - 1)]))
+            if getattr(self, "_ov_ready", False):
+                self.refresh_overview()
 
         def _on_main_tab(self):
             if self.tabs.get() == "Overview":
@@ -2305,6 +2417,8 @@ def build_gui():
                 self._draw_heatmap(rows)
                 self._draw_escalation(rows)
                 self._draw_gaps(rows)
+                self._draw_line(rows)
+                self._draw_bubble(rows)
 
         def _group_counts(self, rows):
             glabel = self.ov_group.get()
@@ -2734,6 +2848,136 @@ def build_gui():
                     self._style_ax(ax, grid_axis="x")
                 fig.subplots_adjust(left=0.24, right=0.96, top=0.90, bottom=0.12)
             self.canvases["Gaps & Roles"].draw_idle()
+
+        def _draw_line(self, rows):
+            """Line graph: incident frequency over time (yearly, or monthly when a
+            single year is selected). Burgundy editorial lines, markers, translucent
+            area fill under the primary line, direct value labels."""
+            fig = self.figs["Line graph"]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            if not rows:
+                ax.text(0.5, 0.5, tr("no_data"), ha="center", va="center", color=CH["tick"])
+                ax.axis("off")
+            else:
+                year_f = self.ov_filters["year"].get()
+                dates = sorted(r["date"] for r in rows if r["date"])
+                span_months = 0
+                if dates:
+                    y0, m0 = int(dates[0][:4]), int(dates[0][5:7])
+                    y1, m1 = int(dates[-1][:4]), int(dates[-1][5:7])
+                    span_months = (y1 - y0) * 12 + (m1 - m0)
+                monthly = (not year_f.startswith("All")) or span_months <= 24
+                if monthly:
+                    if year_f.startswith("All"):
+                        # pick the year with most cases for a monthly view
+                        yc = {}
+                        for d in dates:
+                            yc[d[:4]] = yc.get(d[:4], 0) + 1
+                        year_f = max(yc, key=yc.get) if yc else dates[0][:4]
+                    xs = [f"{year_f}-{m:02d}" for m in range(1, 13)]
+                    xlabels = [f"{m:02d}" for m in range(1, 13)]
+                    xlabel = tr("x_month") + f" {year_f}"
+                    bucket = lambda r: (r["date"] or "")[:7]
+                else:
+                    xs = sorted({d[:4] for d in dates})
+                    xlabels = xs
+                    xlabel = tr("x_year")
+                    bucket = lambda r: (r["date"] or "")[:4]
+                mode = self.line_mode.get()
+                if mode == tr("m_total"):
+                    series = [(tr("total"), [sum(1 for r in rows if bucket(r) == x) for x in xs])]
+                    title = tr("line_total", n=len(rows))
+                else:
+                    gkey = "type" if mode == tr("m_attack") else "perpetrator"
+                    glabel = tr("by_attack") if gkey == "type" else tr("by_perp")
+                    counts = {}
+                    for r in rows:
+                        v = r.get(gkey) or ("(none)" if gkey == "perpetrator" else "—")
+                        counts[v] = counts.get(v, 0) + 1
+                    cats = [c for c, _ in sorted(counts.items(), key=lambda kv: -kv[1])[:5]]
+                    series = [(c, [sum(1 for r in rows if bucket(r) == x and (r.get(gkey) or ("(none)" if gkey == "perpetrator" else "—")) == c) for x in xs]) for c in cats]
+                    title = tr("line_by", g=glabel, n=len(rows))
+                x = range(len(xs))
+                for i, (name, vals) in enumerate(series):
+                    color = BURGUNDY_PALETTE[i % len(BURGUNDY_PALETTE)]
+                    ax.plot(x, vals, color=color, lw=2.4, marker="o", markersize=6,
+                            label=name, zorder=3)
+                    if i == 0:
+                        ax.fill_between(x, vals, color=color, alpha=0.12, zorder=1)
+                    for xi, v in zip(x, vals):
+                        if v:
+                            ax.annotate(str(v), (xi, v), textcoords="offset points",
+                                        xytext=(0, 7), ha="center", fontsize=8,
+                                        color=CH["text_soft"])
+                ax.set_xticks(list(x))
+                ax.set_xticklabels(xlabels, rotation=45, ha="right", fontsize=8)
+                ax.yaxis.set_major_locator(mticker.MaxNLocator(integer=True))
+                ax.set_xlabel(xlabel, color=CH["tick"])
+                ax.set_ylabel(tr("y_cases"), color=CH["tick"])
+                ax.set_title(title, color=CH["text"])
+                ax.legend(fontsize=8, ncol=2)
+                ax.margins(y=0.18)
+                self._style_ax(ax, grid_axis="y")
+            fig.subplots_adjust(bottom=0.22, top=0.90, left=0.08, right=0.98)
+            self.canvases["Line graph"].draw_idle()
+
+        def _draw_bubble(self, rows):
+            """Bubble chart: attack type (X) vs state / perpetrator (Y); circle AREA
+            strictly proportional to incident count (s = count * scale)."""
+            fig = self.figs["Bubble chart"]
+            fig.clear()
+            ax = fig.add_subplot(111)
+            if not rows:
+                ax.text(0.5, 0.5, tr("no_data"), ha="center", va="center", color=CH["tick"])
+                ax.axis("off")
+            else:
+                by_perp = self.bubble_mode.get() == tr("bubble_by_perp")
+                ykey = "perpetrator" if by_perp else "state"
+                yname = tr("y_perp") if by_perp else tr("y_state")
+                attacks = sorted({r["type"] for r in rows})
+                ycount = {}
+                for r in rows:
+                    v = r.get(ykey) or ("(none)" if by_perp else "—")
+                    ycount[v] = ycount.get(v, 0) + 1
+                ys = [v for v, _ in sorted(ycount.items(), key=lambda kv: (-kv[1], kv[0]))[:8]]
+                aidx = {a: i for i, a in enumerate(attacks)}
+                yidx = {v: i for i, v in enumerate(ys)}
+                agg = {}
+                for r in rows:
+                    yv = r.get(ykey) or ("(none)" if by_perp else "—")
+                    if yv in yidx:
+                        k = (aidx[r["type"]], yidx[yv], r["type"])
+                        agg[k] = agg.get(k, 0) + 1
+                scale = 90.0
+                for (xi, yi, atype), n in agg.items():
+                    ax.scatter([xi], [yi], s=n * scale, alpha=0.78,
+                               color=BURGUNDY_PALETTE[aidx[atype] % len(BURGUNDY_PALETTE)],
+                               edgecolor=CH["map_edge"], linewidth=1.0, zorder=3)
+                    if n * scale >= 500:   # count inside notable circles
+                        ax.text(xi, yi, str(n), ha="center", va="center", fontsize=8,
+                                color="#FFFFFF", zorder=4, fontweight="bold")
+                # compact size reference legend (1 / 5 / max cases)
+                maxn = max(agg.values()) if agg else 1
+                ref = sorted({1, 5, maxn})
+                handles = [ax.scatter([], [], s=v * scale, alpha=0.5, color="#7A1228",
+                                      edgecolor=CH["map_edge"], label=f"{v} {tr('cases_n')}")
+                           for v in ref]
+                ax.legend(handles=handles, title=tr("size_legend"), fontsize=7,
+                          title_fontsize=7, loc="upper right", labelspacing=1.4,
+                          borderpad=0.8, scatterpoints=1)
+                ax.set_xticks(range(len(attacks)))
+                ax.set_xticklabels(attacks, rotation=45, ha="right", fontsize=8)
+                ax.set_yticks(range(len(ys)))
+                ax.set_yticklabels(ys, fontsize=8)
+                ax.invert_yaxis()
+                ax.set_xlabel(tr("x_attack"), color=CH["tick"])
+                ax.set_ylabel(yname, color=CH["tick"])
+                ax.set_title(tr("bubble_title", axis=yname, n=len(rows)), color=CH["text"])
+                ax.margins(x=0.08, y=0.12)
+                self._style_ax(ax, grid_axis="both")
+            fig.subplots_adjust(bottom=0.24, top=0.90, left=0.16, right=0.98)
+            self.canvases["Bubble chart"].draw_idle()
 
         def save_chart_png(self):
             from tkinter import filedialog, messagebox
