@@ -15,7 +15,15 @@ if errorlevel 1 (
 )
 
 REM flatten the bundle straight into %TARGET% (exe + _internal at top level)
+REM first: copy auditwheel *.libs dependency DLLs next to their packages in _internal
+for /d %%D in ("C:\mptvenv\Lib\site-packages\*.libs") do (
+  for %%F in ("%%D\*.dll") do (
+    if exist "dist\MexicoPressTracker\_internal\%%~nD" copy /Y "%%F" "dist\MexicoPressTracker\_internal\%%~nD\" >nul
+  )
+)
 xcopy /E /I /Y "dist\MexicoPressTracker\*" "%TARGET%\"
+rmdir /s /q "build" 2>nul
+rmdir /s /q "dist" 2>nul
 rmdir /s /q "build" 2>nul
 rmdir /s /q "dist" 2>nul
 

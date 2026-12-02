@@ -1985,7 +1985,7 @@ def build_gui():
             self.pf["bio"].insert("1.0", self.j.get("bio") or "")
             self.bio_preview = ctk.CTkLabel(right, text="", anchor="w", justify="left",
                                             wraplength=560, text_color=T2("ink_soft"),
-                                            font=ctk.CTkFont(size=10, italic=True))
+                                            font=ctk.CTkFont(size=10, slant="italic"))
             self.bio_preview._mpt_role = "soft"
             self.bio_preview.pack(anchor="w", padx=12, pady=(0, 10))
             self._refresh_bio_preview()
@@ -2067,9 +2067,18 @@ def build_gui():
             self._narr_queued.add(key)
 
             def work():
-                out, was = translate_text(self.con, raw, target)
-                if was and table and rowid and base:
-                    cache_put_field(self.con, table, rowid, base, target, out)
+                # sqlite connections are thread-bound: use a private one here
+                out, was = raw, False
+                try:
+                    con2 = connect()
+                    try:
+                        out, was = translate_text(con2, raw, target)
+                        if was and table and rowid and base:
+                            cache_put_field(con2, table, rowid, base, target, out)
+                    finally:
+                        con2.close()
+                except Exception:
+                    pass
 
                 def done():
                     self._narr_queued.discard(key)
@@ -2166,7 +2175,7 @@ def build_gui():
                 ctk.CTkLabel(body, text=meta, anchor="w", wraplength=700).pack(anchor="w", pady=(2, 0))
                 if r["perpetratorDetail"]:
                     pd = ctk.CTkLabel(body, text="", anchor="w", wraplength=700, justify="left",
-                                      text_color=T2("ink_soft"), font=ctk.CTkFont(size=10, italic=True))
+                                      text_color=T2("ink_soft"), font=ctk.CTkFont(size=10, slant="italic"))
                     pd._mpt_role = "soft"
                     pd.pack(anchor="w", pady=(2, 0))
                     self._narr_set(pd, r["perpetratorDetail"], "incidents", r["id"], "perp_details")
