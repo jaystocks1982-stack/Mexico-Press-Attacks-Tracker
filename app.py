@@ -662,6 +662,39 @@ DARK = dict(
 THEMES = {"light": LIGHT, "dark": DARK}
 
 
+def render_header_flag(mode):
+    """Render the real Mexican flag (mexico_flag_source.jpg) into the right-side
+    header strip: LANCZOS resize preserving the exact 7:4 aspect ratio (gentle
+    vertical center-crop, coat of arms stays centered), smooth left->right alpha
+    fade, composited onto the #111827 header bar. Cached per theme mode next to
+    ui_settings.json as flag_header_cache_<mode>.png."""
+    from PIL import Image, ImageDraw
+    cache = os.path.join(os.path.dirname(ui_settings_path()), f"flag_header_cache_{mode}.png")
+    if os.path.exists(cache):
+        return Image.open(cache).convert("RGB")
+    W, H, S = 520, 64, 4                      # banner size, 4x supersample
+    src = Image.open(asset_path("mexico_flag_source.jpg")).convert("RGB")
+    bw = W * S
+    nh = int(src.height * (bw / src.width))   # keep aspect, never squish
+    big = src.resize((bw, nh), Image.LANCZOS)
+    top = max(0, (nh - H * S) // 2)           # vertical center-crop
+    flag = big.crop((0, top, bw, top + H * S)).convert("RGBA")
+    mask = Image.new("L", (bw, H * S), 0)
+    md = ImageDraw.Draw(mask)
+    for x in range(bw):
+        md.line((x, 0, x, H * S), fill=int(155 * (x / (bw - 1)) ** 1.2))
+    flag.putalpha(mask)
+    bg = Image.new("RGBA", (bw, H * S), (17, 24, 39, 255))   # #111827 header bar
+    bg.alpha_composite(flag)
+    out = bg.resize((W, H), Image.LANCZOS).convert("RGB")
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        out.save(cache)
+    except Exception:
+        pass
+    return out
+
+
 def ui_settings_path():
     """ui_settings.json lives next to incidents.db (same folder as the data)."""
     return os.path.join(os.path.dirname(get_db_path()), "ui_settings.json")
@@ -1776,6 +1809,14 @@ def build_gui():
             """Re-color the entire main window in place for the active THEME."""
             self.configure(fg_color=THEME["page"])
             apply_theme_to(self)                 # role-tagged CTk widgets
+            # swap the cached per-mode header flag variant in place
+            fl = getattr(self, "_flag_lbl", None)
+            if fl is not None and getattr(self, "_flag_imgs", None):
+                m = THEME_MODE[0]
+                if m not in self._flag_imgs:
+                    from customtkinter import CTkImage
+                    self._flag_imgs[m] = CTkImage(light_image=render_header_flag(m), size=(520, 64))
+                fl.configure(image=self._flag_imgs[m])
             self.tabs.apply_theme()              # Records | Overview pill track
             self.ov_tabs.apply_theme()           # 7 chart-tab pill track
             self.table.apply_theme()             # table frame + header
@@ -1824,27 +1865,16 @@ def build_gui():
         def _build_header(self):
             bar = ctk.CTkFrame(self, fg_color="#111827", corner_radius=0)
             bar.pack(fill="x")
-            # fading Mexican flag accent anchored to the right of the header bar.
-            # The pre-rendered PNG (coat of arms already composited + faded at build
-            # time) is copied once into a small disk cache next to ui_settings.json,
-            # so Pillow never re-renders the 4x-supersampled emblem at launch.
+            # fading real Mexican flag anchored to the right of the header bar.
+            # Rendered once from the bundled mexico_flag_source.jpg and cached per
+            # theme mode next to ui_settings.json; swapped live on theme toggle.
             try:
-                from PIL import Image
                 from customtkinter import CTkImage
-                flag_src = asset_path("flag_header.png")
-                cache_dir = os.path.dirname(ui_settings_path())
-                flag_cache = os.path.join(cache_dir, "flag_header_cache.png")
-                if not os.path.exists(flag_cache):
-                    try:
-                        import shutil
-                        os.makedirs(cache_dir, exist_ok=True)
-                        shutil.copyfile(flag_src, flag_cache)
-                    except Exception:
-                        flag_cache = flag_src
-                flag_img = Image.open(flag_cache)
-                self._flag_ctk = CTkImage(light_image=flag_img, size=(520, 64))
-                flag_lbl = ctk.CTkLabel(bar, text="", image=self._flag_ctk, width=520, height=64)
-                flag_lbl.pack(side="right")
+                self._flag_imgs = {THEME_MODE[0]: CTkImage(light_image=render_header_flag(THEME_MODE[0]),
+                                                           size=(520, 64))}
+                self._flag_lbl = ctk.CTkLabel(bar, text="", image=self._flag_imgs[THEME_MODE[0]],
+                                              width=520, height=64)
+                self._flag_lbl.pack(side="right")
             except Exception:
                 pass
             # dark / light mode toggle on the right side of the header bar

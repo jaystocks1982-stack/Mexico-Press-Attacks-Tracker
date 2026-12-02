@@ -235,5 +235,6 @@ def make_theme():
 
 if __name__ == "__main__":
     print(make_icon())
-    print(make_header_flag())
     print(make_theme())
+    # NOTE: the header flag is no longer generated here - the app renders it at
+    # runtime from the real mexico_flag_source.jpg (bundled via --add-data).

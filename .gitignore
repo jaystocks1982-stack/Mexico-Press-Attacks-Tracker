@@ -7,5 +7,4 @@ db_path.txt
 db_created.txt
 *.pyc
 ui_settings.json
-flag_header_cache.png
-MexicoPressTracker/
+flag_header_cache*

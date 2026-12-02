@@ -13,7 +13,7 @@ if errorlevel 1 (
 
 echo.
 echo Building MexicoPressTracker (onedir, then flattened into %TARGET%)...
-python -m PyInstaller --clean --noconfirm --onedir --noconsole --name MexicoPressTracker --icon=app_icon.ico --collect-all customtkinter --collect-all matplotlib --collect-all PIL --collect-all reportlab --collect-all bs4 --add-data "mexico_states.geojson;." --add-data "app_icon.ico;." --add-data "flag_header.png;." --add-data "theme_burgundy.json;." app.py
+python -m PyInstaller --clean --noconfirm --onedir --noconsole --name MexicoPressTracker --icon=app_icon.ico --collect-all customtkinter --collect-all matplotlib --collect-all PIL --collect-all reportlab --collect-all bs4 --add-data "mexico_states.geojson;." --add-data "app_icon.ico;." --add-data "mexico_flag_source.jpg;." --add-data "theme_burgundy.json;." app.py
 if errorlevel 1 (
   echo ERROR: PyInstaller build failed.
   pause
