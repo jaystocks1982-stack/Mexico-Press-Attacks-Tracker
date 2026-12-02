@@ -297,6 +297,11 @@ def migrate(con):
 def connect():
     con = sqlite3.connect(get_db_path())
     con.row_factory = sqlite3.Row
+    # WAL + busy timeout so background translation-cache writes never hit
+    # "database is locked"; foreign keys on for referential integrity.
+    con.execute("PRAGMA journal_mode=WAL;")
+    con.execute("PRAGMA busy_timeout=5000;")
+    con.execute("PRAGMA foreign_keys=ON;")
     migrate(con)
     return con
 
@@ -372,8 +377,57 @@ def delete_article(con, aid):
     con.commit()
 
 
-def fetch_article_metadata(url):
-    """Fetch a news URL and extract og:site_name / og:title (fallback <title>)."""
+def _is_safe_web_url(url, allow_file=False):
+    """Allow only http/https URLs with a public host (file:// only when
+    allow_file=True, for the local selftest fixture). Rejects empty hosts,
+    embedded credentials, and loopback/private/link-local/reserved/multicast
+    IPs (literal or via DNS) so remote metadata fetches cannot hit SSRF
+    targets like 127.0.0.1 or 169.254.169.254."""
+    from urllib.parse import urlparse
+    import ipaddress
+    import socket
+    try:
+        u = urlparse((url or "").strip())
+    except Exception:
+        return False
+    if u.scheme == "file":
+        return bool(allow_file)
+    if u.scheme not in ("http", "https"):
+        return False
+    host = (u.hostname or "").strip().lower().rstrip(".")
+    if not host or u.username or u.password:
+        return False
+
+    def _blocked(ip):
+        return (ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified)
+    try:
+        ip = ipaddress.ip_address(host)
+        return not _blocked(ip)
+    except ValueError:
+        pass
+    if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
+        return False
+    try:  # best-effort DNS check (offline environments simply fail to resolve)
+        for fam, _t, _p, _c, sa in socket.getaddrinfo(host, None):
+            if _blocked(ipaddress.ip_address(sa[0])):
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def _open_web(url):
+    """Open a link in the browser only if it is a safe http(s) URL."""
+    if _is_safe_web_url(url or ""):
+        webbrowser.open(url)
+
+
+def fetch_article_metadata(url, allow_file=False):
+    """Fetch a news URL and extract og:site_name / og:title (fallback <title>).
+    Only safe http/https (or local file:// when allow_file=True) URLs are fetched."""
+    if not _is_safe_web_url(url, allow_file=allow_file):
+        raise ValueError("Refusing to fetch non-http(s) or non-public URL: %r" % (url,))
     import urllib.request
     from bs4 import BeautifulSoup
     req = urllib.request.Request(url, headers={
@@ -423,10 +477,15 @@ def build_case_pdf(path, j, incidents, articles, con=None):
     from reportlab.lib import colors
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as RLImage, Table, TableStyle
     from reportlab.lib.styles import getSampleStyleSheet
+    from xml.sax.saxutils import escape as _xml_escape
     styles = getSampleStyleSheet()
     doc = SimpleDocTemplate(path, pagesize=letter, leftMargin=0.8 * inch, rightMargin=0.8 * inch,
                             topMargin=0.7 * inch, bottomMargin=0.7 * inch,
                             title="Case File - " + (j["name"] or ""))
+    def esc(v):
+        """Escape XML special chars so user data can never break Paragraph markup."""
+        return _xml_escape("" if v is None else str(v))
+
     def ptrans(text):
         """PDF narrative translation in the active language (original kept if
         no translation engine/models are available)."""
@@ -436,7 +495,7 @@ def build_case_pdf(path, j, incidents, articles, con=None):
         return (out + " " + narr_badge()) if was else out
 
     story = [Paragraph(ui_s("Journalist Case File"), styles["Title"]),
-             Paragraph(j["name"] or "", styles["Heading2"]), Spacer(1, 0.1 * inch)]
+             Paragraph(esc(j["name"] or ""), styles["Heading2"]), Spacer(1, 0.1 * inch)]
     if j.get("photo_filename"):
         photo = os.path.join(photos_dir(), j["photo_filename"])
         if os.path.exists(photo):
@@ -445,7 +504,7 @@ def build_case_pdf(path, j, incidents, articles, con=None):
             w = 1.4 * inch
             story.append(RLImage(photo, width=w, height=w * ih / iw))
             story.append(Spacer(1, 0.1 * inch))
-    profile = [[ui_s(k), ptrans(v) if k == "Bio" else (s_tr(v) if k in ("Role", "Beat") else v) or "—"]
+    profile = [[ui_s(k), esc(ptrans(v) if k == "Bio" else (s_tr(v) if k in ("Role", "Beat") else v) or "—")]
                for k, v in [
         ("Name", j["name"]), ("Age / birth year", j["age"]), ("City", j["city"]),
         ("State", j["state"]), ("Outlet", j["outlet"]), ("Role", j["role_title"]),
@@ -462,24 +521,24 @@ def build_case_pdf(path, j, incidents, articles, con=None):
     if not incidents:
         story.append(Paragraph(ui_s("No incidents recorded."), styles["BodyText"]))
     for r in incidents:
-        line = (f"<b>{r['date']}</b> — {s_tr(r['type'])} | {r['municipality'] or '—'}, {r['state']} | "
-                f"{ui_s('Perpetrator:')} {s_tr(r['perpetrator'] or '—')}"
-                + (f" ({ptrans(r['perpetratorDetail'])})" if r["perpetratorDetail"] else "")
-                + f" | {ui_s('Status')}: {s_tr(r['status'])} | {ui_s('CPJ:')} {s_tr(r['cpj_documented'] or 'Pending')}"
-                + (f" | {ui_s('CARTA:')} {r['carta_id']}" if r["carta_id"] else ""))
+        line = (f"<b>{esc(r['date'])}</b> — {esc(s_tr(r['type']))} | {esc(r['municipality'] or '—')}, {esc(r['state'])} | "
+                f"{ui_s('Perpetrator:')} {esc(s_tr(r['perpetrator'] or '—'))}"
+                + (f" ({esc(ptrans(r['perpetratorDetail']))})" if r["perpetratorDetail"] else "")
+                + f" | {ui_s('Status')}: {esc(s_tr(r['status']))} | {ui_s('CPJ:')} {esc(s_tr(r['cpj_documented'] or 'Pending'))}"
+                + (f" | {ui_s('CARTA:')} {esc(r['carta_id'])}" if r["carta_id"] else ""))
         story.append(Paragraph(line, styles["BodyText"]))
         if r["notes"]:
-            story.append(Paragraph(ptrans(r["notes"]), styles["BodyText"]))
+            story.append(Paragraph(esc(ptrans(r["notes"])), styles["BodyText"]))
         if r["source"]:
-            story.append(Paragraph(f"{ui_s('Source')}: {r['source']}", styles["BodyText"]))
+            story.append(Paragraph(f"{ui_s('Source')}: {esc(r['source'])}", styles["BodyText"]))
         story.append(Spacer(1, 0.08 * inch))
     story += [Spacer(1, 0.1 * inch), Paragraph(ui_s("Linked articles"), styles["Heading3"])]
     if not articles:
         story.append(Paragraph(ui_s("No articles linked."), styles["BodyText"]))
     for a in articles:
         story.append(Paragraph(
-            f"[{a['outlet_name'] or '—'}] {ptrans(a['article_title'] or '') or a['url']}"
-            f"<br/><font size=8>{a['url']}</font>", styles["BodyText"]))
+            f"[{esc(a['outlet_name'] or '—')}] {esc(ptrans(a['article_title'] or '')) or esc(a['url'])}"
+            f"<br/><font size=8>{esc(a['url'])}</font>", styles["BodyText"]))
 
     def _footer(canvas, doc_):
         """Subtle attribution footer on every page + page number."""
@@ -625,6 +684,13 @@ def import_records(con, data):
     added = updated = 0
     for rec in rows:
         rec = {c: rec.get(c, "") for c in COLUMNS}
+        if not valid_date(rec["date"]):
+            raise ValueError("Invalid record %r: date %r is not a real YYYY-MM-DD date"
+                             % (rec.get("id") or "(no id)", rec["date"]))
+        for k in ("state", "victim", "type"):
+            if not isinstance(rec[k], str) or not rec[k].strip():
+                raise ValueError("Invalid record %r: field %r must be a non-empty string"
+                                 % (rec.get("id") or "(no id)", k))
         if not rec["id"]:
             rec["id"] = new_id()
         upsert(con, rec)
@@ -1308,7 +1374,7 @@ def run_selftest():
         fh.write('<html><head><meta property="og:site_name" content="TestOutlet">'
                  '<meta property="og:title" content="Test Headline"></head><body></body></html>')
     from pathlib import Path
-    outlet, title = fetch_article_metadata(Path(tmp).as_uri())
+    outlet, title = fetch_article_metadata(Path(tmp).as_uri(), allow_file=True)
     check("og:site_name/og:title extraction", outlet == "TestOutlet" and title == "Test Headline")
     # --- offline translation cache / schema ---
     check("translation_cache table exists", "translation_cache" in tables or
@@ -1340,6 +1406,50 @@ def run_selftest():
     _drop_cached_translations(con, "will-be-edited-src")
     con.commit()
     check("edit invalidates translation cache", cache_get(con, "will-be-edited-src", "es") is None)
+    # --- security hardening: URL scheme / SSRF guard ---
+    check("safe url http ok", _is_safe_web_url("http://example.com/a"))
+    check("safe url https ok", _is_safe_web_url("https://example.com/a?b=c"))
+    check("safe url ftp rejected", not _is_safe_web_url("ftp://example.com/x"))
+    check("safe url file rejected by default", not _is_safe_web_url("file:///etc/passwd"))
+    check("safe url file allowed with flag", _is_safe_web_url("file:///tmp/a.html", allow_file=True))
+    check("safe url empty host rejected", not _is_safe_web_url("http://"))
+    check("safe url loopback rejected", not _is_safe_web_url("http://127.0.0.1/"))
+    check("safe url private rejected", not _is_safe_web_url("http://192.168.1.1/admin"))
+    check("safe url link-local rejected", not _is_safe_web_url("http://169.254.169.254/latest"))
+    check("safe url ipv6 loopback rejected", not _is_safe_web_url("http://[::1]/"))
+    check("safe url credentials rejected", not _is_safe_web_url("http://user:pass@example.com/"))
+    check("safe url javascript rejected", not _is_safe_web_url("javascript:alert(1)"))
+    # --- security hardening: JSON import validation ---
+    try:
+        import_records(con, {"records": [{"id": "bad-1", "date": "2024-13-40", "state": "Sinaloa",
+                                           "victim": "X", "type": "Killing"}]})
+        check("import rejects invalid date", False)
+    except ValueError:
+        check("import rejects invalid date", True)
+    try:
+        import_records(con, {"records": [{"id": "bad-2", "date": "2024-05-01", "state": "",
+                                           "victim": "X", "type": "Killing"}]})
+        check("import rejects empty state", False)
+    except ValueError:
+        check("import rejects empty state", True)
+    check("bad imports left no rows", con.execute("SELECT COUNT(*) c FROM incidents WHERE id LIKE 'bad-%'").fetchone()["c"] == 0)
+    # --- security hardening: XML escaping in PDF export ---
+    evil_j = {k: "" for k in JOURNALIST_COLUMNS}
+    evil_j.update({"id": "j-x", "name": 'A & B <script> "q"', "bio": "5 < 6 & 7 > 4",
+                   "outlet": "O & Co", "cpj_documented": "No", "carta_entry": "No"})
+    evil_r = {c: "" for c in COLUMNS}
+    evil_r.update({"id": "id-e", "date": "2024-05-01", "state": "Sinaloa", "victim": "V & <W>",
+                   "type": "Killing", "municipality": "Culiacán & <x>", "perpetrator": "Unknown",
+                   "perpetratorDetail": "a<b>&c", "status": "Confirmed", "notes": "n & <tag>",
+                   "source": "https://example.org/?a=1&b=2", "cpj_documented": "Pending"})
+    evil_a = {"id": "a-e", "journalist_id": "j-x", "url": "https://example.org/?a=1&b=2",
+              "outlet_name": "O & <u>", "article_title": "T & <t>", "date_added": ""}
+    pdf_path = os.path.join(tempfile.mkdtemp(), "evil.pdf")
+    try:
+        build_case_pdf(pdf_path, evil_j, [evil_r], [evil_a])
+        check("pdf export escapes XML chars", os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 500)
+    except Exception:
+        check("pdf export escapes XML chars", False)
     ok = all(c for _, c in results)
     lines = [("PASS " if passed else "FAIL ") + name for name, passed in results]
     lines.append("SELFTEST " + ("OK" if ok else "FAILED"))
@@ -2188,7 +2298,7 @@ def build_gui():
                     l = tk.Label(body, text=r["source"], fg=BURGUNDY, cursor="hand2", anchor="w",
                                  font=("Segoe UI", 9, "underline"))
                     l.pack(anchor="w", pady=(2, 0))
-                    l.bind("<Button-1>", lambda e, u=r["source"]: webbrowser.open(u))
+                    l.bind("<Button-1>", lambda e, u=r["source"]: _open_web(u))
 
         # ----- articles card -----
         def _build_articles_card(self, parent):
@@ -2225,7 +2335,7 @@ def build_gui():
                                 cursor="hand2", anchor="w", font=("Segoe UI", 10, "underline"),
                                 wraplength=600, justify="left")
                 link.pack(side="left", fill="x", expand=True, pady=6)
-                link.bind("<Button-1>", lambda e, u=a["url"]: webbrowser.open(u))
+                link.bind("<Button-1>", lambda e, u=a["url"]: _open_web(u))
                 self._narr_set(link, a["article_title"] or "", "journalist_articles", a["id"], "title")
                 make_secondary_btn(row, ui_s("Edit"), width=56, height=26,
                                    command=lambda aid=a["id"]: self.edit_article(aid)).pack(side="right", padx=4, pady=4)
@@ -2298,7 +2408,10 @@ def build_gui():
             messagebox.showinfo("PDF saved", "Case file saved to:\n" + path)
 
         def print_pdf(self):
-            tmp = os.path.join(tempfile.gettempdir(), "case-file-print.pdf")
+            # unique temp file per print job - concurrent/multi-user prints never collide
+            fh = tempfile.NamedTemporaryFile(prefix="mpt-print-", suffix=".pdf", delete=False)
+            tmp = fh.name
+            fh.close()
             build_case_pdf(tmp, *self._dossier_data())
             os.startfile(tmp, "print")
 
@@ -3774,7 +3887,7 @@ def build_gui():
             if not rid:
                 return
             row = self.con.execute("SELECT source FROM incidents WHERE id=?", (rid,)).fetchone()
-            if row and row["source"].startswith("http"):
+            if row and _is_safe_web_url(row["source"] or ""):
                 webbrowser.open(row["source"])
 
         def clear_filters(self):
