@@ -722,6 +722,12 @@ def save_ui_mode(mode):
 THEME_MODE = [load_ui_mode()]
 THEME = dict(THEMES[THEME_MODE[0]])
 
+
+def cur(pair):
+    """Resolve a (light_hex, dark_hex) pair to the scalar for the active mode.
+    Plain-tk widgets (Records table) store pairs and resolve them via this."""
+    return pair[0] if THEME_MODE[0] == "light" else pair[1]
+
 # Offline coordinates (lon, lat) of major Mexican municipalities for the hotspot overlay
 MUNI_COORDS = {
     "Ciudad de México": (-99.1332, 19.4326), "Guadalajara": (-103.3496, 20.6597),
@@ -1014,6 +1020,21 @@ def build_gui():
         CELL_FONT = ("Segoe UI", 9)
         HEAD_FONT = ("Segoe UI", 9, "bold")
         ROW_HEIGHT = 38  # px per row (font line + vertical padding)
+        # (light, dark) pairs for every tk widget in the table - resolved via cur()
+        # on theme switch, so rows never need re-rendering and contrast stays crisp
+        ROW_EVEN = ("#FFFFFF", "#1E293B")
+        ROW_ODD = ("#F8FAFC", "#172033")
+        ROW_SEL = ("#FFF1F2", "#3B121F")
+        TXT_MAIN = ("#0F172A", "#F8FAFC")     # bold Journalist/Target name
+        TXT_CELL = ("#334155", "#E2E8F0")     # all other columns
+        TXT_KILL = ("#991B1B", "#F87171")     # killing victim name
+        GRID_T = ("#E2E8F0", "#334155")
+        HEAD_BG_T = ("#FFFFFF", "#1E293B")
+        HEAD_FG_T = ("#0F172A", "#F8FAFC")
+        SPINE_T = ("#CBD5E1", "#475569")
+        CARD_T = ("#FFFFFF", "#1E293B")
+        STATUS_PILL_T = {k: (LIGHT["status_pills"][k], DARK["status_pills"][k])
+                         for k in LIGHT["status_pills"]}
 
         def __init__(self, master, on_double=None, on_select=None, on_header=None, on_victim=None):
             super().__init__(master, fg_color=T2("card"), corner_radius=10,
@@ -1114,8 +1135,10 @@ def build_gui():
 
         def add_row(self, rec):
             rid = rec["id"]
-            base = self.BG_ODD if len(self.rows) % 2 else self.BG_EVEN
+            base_t = self.ROW_ODD if len(self.rows) % 2 else self.ROW_EVEN
+            base = cur(base_t)
             row = tk.Frame(self.inner, bg=base)
+            row._mpt_bg = base_t
             is_outlet_target = (rec.get("target_type") or "Journalist") == "News Outlet"
             vals = {
                 "date": rec["date"], "victim": rec["victim"],
@@ -1129,20 +1152,19 @@ def build_gui():
             cells = []
             for i, (key, title, frac) in enumerate(self.COLS):
                 cell = tk.Frame(row, bg=base)
+                cell._mpt_bg = base_t          # same as row -> never a mismatched box
                 cell.grid(row=0, column=i, sticky="nsew")
                 row.grid_columnconfigure(i, weight=0, minsize=self.col_px[key])
-                fg, font = INK_SOFT, self.CELL_FONT
-                if key == "victim":
-                    font = ("Segoe UI", 9, "bold")
-                    if rec["type"] == "Killing":
-                        fg = ACCENT
                 if key == "status":
-                    # soft rounded color-coded pill badge instead of plain text
-                    pbg, pfg = self.STATUS_PILL.get(rec["status"], (TRACK_BG, TRACK_TEXT))
-                    pill = tk.Frame(cell, bg=pbg)
+                    # soft rounded color-coded pill badge; colors are (light,dark) pairs
+                    pair = self.STATUS_PILL_T.get(rec["status"], (T2("track"), T2("track_text")))
+                    pill = tk.Frame(cell, bg=cur(pair[0]))
                     pill._mpt_pill = True
+                    pill._mpt_bg = pair[0]
                     lbl = tk.Label(pill, text=vals[key], font=("Segoe UI", 8, "bold"),
-                                   fg=pfg, bg=pbg, anchor="w", padx=8, pady=2)
+                                   fg=cur(pair[1]), bg=cur(pair[0]), anchor="w", padx=8, pady=2)
+                    lbl._mpt_fg = pair[1]
+                    lbl._mpt_bg = pair[0]
                     lbl.pack()
                     pill.pack(anchor="w", padx=(8, 0), pady=7)
                     widgets = (cell, lbl, pill)
@@ -1150,11 +1172,12 @@ def build_gui():
                     # holder row so [Outlet] / [GBV] badges sit next to the name
                     holder = tk.Frame(cell, bg=base)
                     holder._mpt_pill = False
+                    holder._mpt_bg = base_t
                     holder.pack(fill="both", expand=True)   # must be packed to map/expand
                     widgets = [cell, holder]
                     # primary target name, falling back to the outlet field if blank
                     name = rec.get("victim") or rec.get("outlet") or "—"
-                    if (rec.get("target_type") or "Journalist") == "News Outlet":
+                    if is_outlet_target:
                         p = tk.Frame(holder, bg="#EDE9FE")
                         p._mpt_pill = True
                         tk.Label(p, text="Outlet", font=("Segoe UI", 7, "bold"),
@@ -1168,16 +1191,19 @@ def build_gui():
                                  fg="#9D174D", bg="#FCE7F3", padx=5, pady=1).pack()
                         p.pack(side="left", padx=(2, 2), pady=7)
                         widgets.append(p)
-                    lbl = tk.Label(holder, text=name,
-                                   font=font, fg=(ACCENT if rec["type"] == "Killing" else THEME["ink"]),
-                                   bg=base, anchor="w", justify="left", padx=6, pady=7)
-                    lbl._mpt_kill = (rec["type"] == "Killing")
+                    kill = rec["type"] == "Killing"
+                    fg_t = self.TXT_KILL if kill else self.TXT_MAIN
+                    lbl = tk.Label(holder, text=name, font=("Segoe UI", 9, "bold"),
+                                   fg=cur(fg_t), bg=base, anchor="w", justify="left", padx=6, pady=7)
+                    lbl._mpt_fg = fg_t
+                    lbl._mpt_kill = kill
                     lbl.pack(side="left", fill="both", expand=True)
                     widgets.append(lbl)
                     widgets = tuple(widgets)
                 else:
-                    lbl = tk.Label(cell, text=vals[key], font=font, fg=fg, bg=base,
-                                   anchor="w", justify="left", padx=10, pady=7)
+                    lbl = tk.Label(cell, text=vals[key], font=self.CELL_FONT, fg=cur(self.TXT_CELL),
+                                   bg=base, anchor="w", justify="left", padx=10, pady=7)
+                    lbl._mpt_fg = self.TXT_CELL
                     lbl.pack(fill="both", expand=True)
                     widgets = (cell, lbl)
                 for w in widgets:
@@ -1195,24 +1221,44 @@ def build_gui():
                     lbl.bind("<Button-1>", _open)
                 self._cell_labels[i].append(lbl)
                 cells.append((cell, lbl))
-            sep = tk.Frame(self.inner, bg=self.GRID, height=1)
+            sep = tk.Frame(self.inner, bg=cur(self.GRID_T), height=1)
+            sep._mpt_bg = self.GRID_T
             sep.pack(fill="x")
             sep.bind("<MouseWheel>", self._wheel)
             row.pack(fill="x")
             self.rows[rid] = (row, cells, sep, base)
 
-        def select(self, rid):
-            self.selected = rid
-            for r, (row, cells, sep, base) in self.rows.items():
-                bg = self.BG_SEL if r == rid else base
+        def _paint(self):
+            """Resolve every stored (light,dark) pair to the active mode and repaint
+            the header + all rows in place (selection highlight included)."""
+            head_bg, head_fg = cur(self.HEAD_BG_T), cur(self.HEAD_FG_T)
+            self.header.configure(bg=head_bg)
+            self.head_line.configure(bg=cur(self.SPINE_T))
+            for lbl in self.head_lbls.values():
+                lbl.configure(bg=head_bg, fg=head_fg)
+            card = cur(self.CARD_T)
+            self.body.configure(bg=card)
+            self.canvas.configure(bg=card)
+            self.inner.configure(bg=card)
+            for r, (row, cells, sep, _base) in self.rows.items():
+                bg = cur(self.ROW_SEL if r == self.selected else row._mpt_bg)
                 row.configure(bg=bg)
+                sep.configure(bg=cur(self.GRID_T))
                 for cell, lbl in cells:
                     cell.configure(bg=bg)
                     m = lbl.master
-                    if m is cell:
-                        lbl.configure(bg=bg)
-                    elif not getattr(m, "_mpt_pill", False):
-                        m.configure(bg=bg)   # victim holder frame; pill badges keep their colors
+                    if getattr(m, "_mpt_pill", False):
+                        # status pill badge keeps its own colors
+                        m.configure(bg=cur(m._mpt_bg))
+                        lbl.configure(bg=cur(m._mpt_bg), fg=cur(lbl._mpt_fg))
+                    else:
+                        if m is not cell:
+                            m.configure(bg=bg)      # victim holder follows the row
+                        lbl.configure(bg=bg, fg=cur(lbl._mpt_fg))
+
+        def select(self, rid):
+            self.selected = rid
+            self._paint()
             if self.on_select:
                 self.on_select(rid)
 
@@ -1220,42 +1266,10 @@ def build_gui():
             return self.selected
 
         def apply_theme(self):
-            """Re-color the whole table in place after a live theme switch -
-            no row destruction/recreation, just bg swaps on existing widgets."""
-            self.BG_HEAD = THEME["card"]
-            self.BG_ODD = THEME["card"]
-            self.BG_EVEN = THEME["sub"]
-            self.BG_SEL = THEME["row_sel"]
-            self.GRID = THEME["grid"]
+            """Live theme switch: resolve every (light,dark) pair to the active
+            mode and repaint the table in place - no row rebuild."""
             self.STATUS_PILL = dict(THEME["status_pills"])
-            self.configure(fg_color=T2("card"), border_color=T2("border"))
-            self.header.configure(bg=self.BG_HEAD)
-            self.head_line.configure(bg=THEME["spine"])
-            for lbl in self.head_lbls.values():
-                lbl.configure(bg=self.BG_HEAD, fg=THEME["ink"])
-            self.body.configure(bg=THEME["card"])
-            self.canvas.configure(bg=THEME["card"])
-            self.inner.configure(bg=THEME["card"])
-            for i, (r, (row, cells, sep, _base)) in enumerate(self.rows.items()):
-                bg = self.BG_SEL if r == self.selected else (self.BG_ODD if i % 2 else self.BG_EVEN)
-                row.configure(bg=bg)
-                sep.configure(bg=self.GRID)
-                for cell, lbl in cells:
-                    cell.configure(bg=bg)
-                    m = lbl.master
-                    if m is cell:
-                        lbl.configure(bg=bg)
-                    elif not getattr(m, "_mpt_pill", False):
-                        m.configure(bg=bg)   # victim holder; pill badges recolored below
-                # tk widgets can't use (light,dark) tuples: recolor badges + name fg
-                status_cell, status_lbl = cells[5]
-                pill = status_lbl.master
-                if getattr(pill, "_mpt_pill", False):
-                    pbg, pfg = self.STATUS_PILL.get(status_lbl.cget("text"), (T2("track"), T2("track_text")))
-                    pill.configure(bg=pbg)
-                    status_lbl.configure(bg=pbg, fg=pfg)
-                victim_lbl = cells[1][1]
-                victim_lbl.configure(fg=(ACCENT if getattr(victim_lbl, "_mpt_kill", False) else THEME["ink"]))
+            self._paint()
 
     class PillTabs(ctk.CTkFrame):
         """Borderless pill-button tab group. Replaces CTkTabview/CTkSegmentedButton,
