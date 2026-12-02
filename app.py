@@ -1130,6 +1130,12 @@ def _load_argos():
             _ARGOS["ok"] = bool(_ARGOS["pair"])
     except Exception:
         _ARGOS["ok"] = False
+        try:
+            import traceback
+            with open(os.path.join(_app_base(), "argos_debug.txt"), "w", encoding="utf-8") as fh:
+                fh.write(traceback.format_exc())
+        except Exception:
+            pass
     return _ARGOS["ok"]
 
 
