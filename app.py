@@ -1076,8 +1076,11 @@ def build_gui():
             rid = rec["id"]
             base = self.BG_ODD if len(self.rows) % 2 else self.BG_EVEN
             row = tk.Frame(self.inner, bg=base)
+            is_outlet_target = (rec.get("target_type") or "Journalist") == "News Outlet"
             vals = {
-                "date": rec["date"], "victim": rec["victim"], "outlet": rec["outlet"] or "—",
+                "date": rec["date"], "victim": rec["victim"],
+                # outlet-targeted attacks show "—" in the Outlet column (name lives in Journalist/Target)
+                "outlet": "—" if is_outlet_target else (rec["outlet"] or "—"),
                 "type": rec["type"],
                 "state": rec["state"] + ((" - " + rec["municipality"]) if rec["municipality"] else ""),
                 "status": rec["status"],
@@ -1107,7 +1110,10 @@ def build_gui():
                     # holder row so [Outlet] / [GBV] badges sit next to the name
                     holder = tk.Frame(cell, bg=base)
                     holder._mpt_pill = False
+                    holder.pack(fill="both", expand=True)   # must be packed to map/expand
                     widgets = [cell, holder]
+                    # primary target name, falling back to the outlet field if blank
+                    name = rec.get("victim") or rec.get("outlet") or "—"
                     if (rec.get("target_type") or "Journalist") == "News Outlet":
                         p = tk.Frame(holder, bg="#EDE9FE")
                         p._mpt_pill = True
@@ -1122,8 +1128,9 @@ def build_gui():
                                  fg="#9D174D", bg="#FCE7F3", padx=5, pady=1).pack()
                         p.pack(side="left", padx=(2, 2), pady=7)
                         widgets.append(p)
-                    lbl = tk.Label(holder, text=vals[key], font=font, fg=fg, bg=base,
-                                   anchor="w", justify="left", padx=6, pady=7)
+                    lbl = tk.Label(holder, text=name,
+                                   font=font, fg=(ACCENT if rec["type"] == "Killing" else THEME["ink"]),
+                                   bg=base, anchor="w", justify="left", padx=6, pady=7)
                     lbl.pack(side="left", fill="both", expand=True)
                     widgets.append(lbl)
                     widgets = tuple(widgets)
@@ -2673,7 +2680,8 @@ def build_gui():
             self.f_labels["victim"].configure(
                 text="News outlet name *" if is_outlet else "Journalist / media worker *")
             anchor = self.f_labels["type"]
-            for key in ("role", "gender", "vulnerable_group"):
+            # outlet-targeted attacks: hide the redundant Media outlet input too
+            for key in ("outlet", "role", "gender", "vulnerable_group"):
                 if show_person:
                     self.f_labels[key].pack(anchor="w", padx=6, pady=(8, 2), before=anchor)
                     self.f[key].pack(fill="x", padx=6, pady=(0, 2), before=anchor)
@@ -2717,7 +2725,9 @@ def build_gui():
                 "vulnerable_group": g("vulnerable_group") or "None / Unspecified",
             }
             if target == "News Outlet":
-                # outlet-targeted attacks carry safe defaults for person-only fields
+                # outlet-targeted attacks carry safe defaults for person-only fields;
+                # the name lives in `victim` and the Outlet column renders "—"
+                rec["outlet"] = ""
                 rec["gender"] = "Unspecified"
                 rec["gender_violence"] = "No"
                 rec["vulnerable_group"] = "None / Unspecified"
