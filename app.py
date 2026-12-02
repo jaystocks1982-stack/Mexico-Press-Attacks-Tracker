@@ -37,6 +37,7 @@ def asset_path(name):
     return os.path.join(base, name)
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -186,6 +187,34 @@ def get_db_path():
     return os.path.join(base, "incidents.db")
 
 
+def _app_base():
+    """Folder that holds the runtime data next to the .exe (frozen) or the app
+    root when running from source; falls back to the DB folder."""
+    cands = []
+    if getattr(sys, "frozen", False):
+        cands.append(os.path.dirname(sys.executable))
+    cands.append(os.path.dirname(os.path.abspath(__file__)))
+    cands.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # src/ -> app root
+    cands.append(os.path.dirname(get_db_path()))
+    for c in cands:
+        if os.path.isdir(os.path.join(c, "argos_models")):
+            return c
+    return cands[0]
+
+
+# ---- Offline neural translation (argostranslate) runtime configuration ----
+# Set BEFORE argostranslate is ever imported (it is imported lazily, only when
+# a narrative field actually needs translating). The .argosmodel language
+# packages live in <app>/argos_models (ARGOS_PACKAGES_DIR) and the MiniSBD
+# sentence-splitter ONNX models in <app>/argos_data, so translation is 100%
+# offline - zero cloud API calls. float32 compute type: the int8 "auto" path
+# produces garbage under Windows-on-ARM emulation.
+os.environ["ARGOS_PACKAGES_DIR"] = os.path.join(_app_base(), "argos_models")
+os.environ.setdefault("ARGOS_DEVICE_TYPE", "cpu")
+os.environ["ARGOS_CHUNK_TYPE"] = "MINISBD"       # packaged MiniSBD onnx, no stanza/torch
+os.environ["ARGOS_COMPUTE_TYPE"] = "float32"     # stable under ARM64 emulation
+
+
 def _load_mpl():
     """Import matplotlib + numpy lazily on first Overview use (not at startup)
     and publish the names into module globals so the _draw_* helpers work."""
@@ -229,12 +258,31 @@ def migrate(con):
                       ("gender_violence", "'No'"), ("vulnerable_group", "'None / Unspecified'")]:
         if col not in cols:
             con.execute(f"ALTER TABLE incidents ADD COLUMN {col} TEXT DEFAULT {dflt}")
+    # cached narrative translations (never overwrite the original columns);
+    # INSERT OR REPLACE in upsert() resets these to NULL whenever the source
+    # text is edited, which invalidates the cached translation automatically.
+    for col in ("notes_en", "notes_es", "perp_details_en", "perp_details_es"):
+        if col not in cols:
+            con.execute(f"ALTER TABLE incidents ADD COLUMN {col} TEXT DEFAULT NULL")
+    # generic content-hash translation cache (source_hash + target_lang)
+    con.execute("""CREATE TABLE IF NOT EXISTS translation_cache (
+                       source_hash TEXT NOT NULL,
+                       target_lang TEXT NOT NULL,
+                       translated_text TEXT NOT NULL,
+                       PRIMARY KEY (source_hash, target_lang))""")
     con.execute(JOURNALISTS_SCHEMA)
     jcols = {r[1] for r in con.execute("PRAGMA table_info(journalists)").fetchall()}
     for col, dflt in [("gender", "'Unspecified'"), ("vulnerable_group", "'None / Unspecified'")]:
         if col not in jcols:
             con.execute(f"ALTER TABLE journalists ADD COLUMN {col} TEXT DEFAULT {dflt}")
+    for col in ("bio_en", "bio_es"):
+        if col not in jcols:
+            con.execute(f"ALTER TABLE journalists ADD COLUMN {col} TEXT DEFAULT NULL")
     con.execute(ARTICLES_SCHEMA)
+    acols = {r[1] for r in con.execute("PRAGMA table_info(journalist_articles)").fetchall()}
+    for col in ("title_en", "title_es"):
+        if col not in acols:
+            con.execute(f"ALTER TABLE journalist_articles ADD COLUMN {col} TEXT DEFAULT NULL")
     names = [r[0] for r in con.execute(
         "SELECT DISTINCT victim FROM incidents WHERE victim IS NOT NULL AND victim<>''").fetchall()]
     for n in names:
@@ -269,6 +317,9 @@ def get_journalist_by_name(con, name):
 
 
 def upsert_journalist(con, rec):
+    old = con.execute("SELECT bio FROM journalists WHERE id=?", (rec.get("id"),)).fetchone()
+    if old:
+        _drop_cached_translations(con, old["bio"])
     con.execute(
         "INSERT OR REPLACE INTO journalists (id,name,age,city,state,outlet,role_title,beat,bio,"
         "photo_filename,cpj_documented,carta_entry,carta_id,gender,vulnerable_group) "
@@ -308,6 +359,9 @@ def add_article(con, jid, url, outlet_name, article_title):
 
 
 def update_article(con, aid, url, outlet_name, article_title):
+    old = con.execute("SELECT article_title FROM journalist_articles WHERE id=?", (aid,)).fetchone()
+    if old:
+        _drop_cached_translations(con, old["article_title"])
     con.execute("UPDATE journalist_articles SET url=?, outlet_name=?, article_title=? WHERE id=?",
                 (url, outlet_name, article_title, aid))
     con.commit()
@@ -359,9 +413,11 @@ def save_portrait(src_path, jid):
     return os.path.basename(dest)
 
 
-def build_case_pdf(path, j, incidents, articles):
+def build_case_pdf(path, j, incidents, articles, con=None):
     """Render a clean PDF dossier: portrait, profile table, CPJ/CARTA status,
-    chronological incident history, and linked articles."""
+    chronological incident history, and linked articles. Labels follow the
+    active EN|ES language; narrative fields are translated offline (cache-first)
+    when a db connection is passed - the originals are never modified."""
     from reportlab.lib.pagesizes import letter
     from reportlab.lib.units import inch
     from reportlab.lib import colors
@@ -371,7 +427,15 @@ def build_case_pdf(path, j, incidents, articles):
     doc = SimpleDocTemplate(path, pagesize=letter, leftMargin=0.8 * inch, rightMargin=0.8 * inch,
                             topMargin=0.7 * inch, bottomMargin=0.7 * inch,
                             title="Case File - " + (j["name"] or ""))
-    story = [Paragraph("Journalist Case File", styles["Title"]),
+    def ptrans(text):
+        """PDF narrative translation in the active language (original kept if
+        no translation engine/models are available)."""
+        if con is None or not (text or "").strip():
+            return text
+        out, was = translate_text(con, text, LANG_MODE[0])
+        return (out + " " + narr_badge()) if was else out
+
+    story = [Paragraph(ui_s("Journalist Case File"), styles["Title"]),
              Paragraph(j["name"] or "", styles["Heading2"]), Spacer(1, 0.1 * inch)]
     if j.get("photo_filename"):
         photo = os.path.join(photos_dir(), j["photo_filename"])
@@ -381,7 +445,8 @@ def build_case_pdf(path, j, incidents, articles):
             w = 1.4 * inch
             story.append(RLImage(photo, width=w, height=w * ih / iw))
             story.append(Spacer(1, 0.1 * inch))
-    profile = [[k, v or "—"] for k, v in [
+    profile = [[ui_s(k), ptrans(v) if k == "Bio" else (s_tr(v) if k in ("Role", "Beat") else v) or "—"]
+               for k, v in [
         ("Name", j["name"]), ("Age / birth year", j["age"]), ("City", j["city"]),
         ("State", j["state"]), ("Outlet", j["outlet"]), ("Role", j["role_title"]),
         ("Beat", j["beat"]), ("Bio", j["bio"]), ("CPJ documented", j["cpj_documented"]),
@@ -393,27 +458,27 @@ def build_case_pdf(path, j, incidents, articles):
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("FONTSIZE", (0, 0), (-1, -1), 9),
     ]))
-    story += [t, Spacer(1, 0.2 * inch), Paragraph("Incident history (chronological)", styles["Heading3"])]
+    story += [t, Spacer(1, 0.2 * inch), Paragraph(ui_s("Incident history (chronological)"), styles["Heading3"])]
     if not incidents:
-        story.append(Paragraph("No incidents recorded.", styles["BodyText"]))
+        story.append(Paragraph(ui_s("No incidents recorded."), styles["BodyText"]))
     for r in incidents:
-        line = (f"<b>{r['date']}</b> — {r['type']} | {r['municipality'] or '—'}, {r['state']} | "
-                f"Perpetrator: {r['perpetrator'] or '—'}"
-                + (f" ({r['perpetratorDetail']})" if r["perpetratorDetail"] else "")
-                + f" | Status: {r['status']} | CPJ: {r['cpj_documented'] or 'Pending'}"
-                + (f" | CARTA: {r['carta_id']}" if r["carta_id"] else ""))
+        line = (f"<b>{r['date']}</b> — {s_tr(r['type'])} | {r['municipality'] or '—'}, {r['state']} | "
+                f"{ui_s('Perpetrator:')} {s_tr(r['perpetrator'] or '—')}"
+                + (f" ({ptrans(r['perpetratorDetail'])})" if r["perpetratorDetail"] else "")
+                + f" | {ui_s('Status')}: {s_tr(r['status'])} | {ui_s('CPJ:')} {s_tr(r['cpj_documented'] or 'Pending')}"
+                + (f" | {ui_s('CARTA:')} {r['carta_id']}" if r["carta_id"] else ""))
         story.append(Paragraph(line, styles["BodyText"]))
         if r["notes"]:
-            story.append(Paragraph(r["notes"], styles["BodyText"]))
+            story.append(Paragraph(ptrans(r["notes"]), styles["BodyText"]))
         if r["source"]:
-            story.append(Paragraph(f"Source: {r['source']}", styles["BodyText"]))
+            story.append(Paragraph(f"{ui_s('Source')}: {r['source']}", styles["BodyText"]))
         story.append(Spacer(1, 0.08 * inch))
-    story += [Spacer(1, 0.1 * inch), Paragraph("Linked articles", styles["Heading3"])]
+    story += [Spacer(1, 0.1 * inch), Paragraph(ui_s("Linked articles"), styles["Heading3"])]
     if not articles:
-        story.append(Paragraph("No articles linked.", styles["BodyText"]))
+        story.append(Paragraph(ui_s("No articles linked."), styles["BodyText"]))
     for a in articles:
         story.append(Paragraph(
-            f"[{a['outlet_name'] or '—'}] {a['article_title'] or a['url']}"
+            f"[{a['outlet_name'] or '—'}] {ptrans(a['article_title'] or '') or a['url']}"
             f"<br/><font size=8>{a['url']}</font>", styles["BodyText"]))
 
     def _footer(canvas, doc_):
@@ -427,7 +492,7 @@ def build_case_pdf(path, j, incidents, articles):
         canvas.drawString(0.8 * inch, 0.42 * inch,
                           "© 2026 Jan-Albert Hootsen · Mexico Press Attacks Tracker "
                           "(Confidential Research Dossier)")
-        canvas.drawRightString(letter[0] - 0.8 * inch, 0.42 * inch, "Page %d" % doc_.page)
+        canvas.drawRightString(letter[0] - 0.8 * inch, 0.42 * inch, ui_s("Page") + " %d" % doc_.page)
         canvas.restoreState()
 
     doc.build(story, onFirstPage=_footer, onLaterPages=_footer)
@@ -473,7 +538,23 @@ def list_records(con, search="", year="", state="", type_=""):
     return [row_to_dict(r) for r in con.execute(sql, params).fetchall()]
 
 
+def _text_hash(text):
+    return hashlib.sha1((text or "").encode("utf-8")).hexdigest()
+
+
+def _drop_cached_translations(con, *texts):
+    """Invalidate generic cache rows for source texts that were just edited."""
+    hashes = [_text_hash(t) for t in texts if t]
+    if hashes:
+        con.execute("DELETE FROM translation_cache WHERE source_hash IN (%s)"
+                    % ",".join("?" * len(hashes)), hashes)
+
+
 def upsert(con, rec):
+    old = con.execute("SELECT notes, perpetratorDetail FROM incidents WHERE id=?",
+                      (rec.get("id"),)).fetchone()
+    if old:
+        _drop_cached_translations(con, old["notes"], old["perpetratorDetail"])
     con.execute(
         """INSERT OR REPLACE INTO incidents
            (id,date,state,municipality,victim,outlet,role,type,perpetrator,
@@ -783,6 +864,313 @@ def cur(pair):
     Plain-tk widgets (Records table) store pairs and resolve them via this."""
     return pair[0] if THEME_MODE[0] == "light" else pair[1]
 
+
+# ================= Offline EN<->ES translation (argostranslate) =================
+# Structured-field (dropdown option / badge) translations, applied at render
+# time only - the database always stores the original English values.
+STRUCT_ES = {
+    # attack types
+    "Killing": "Asesinato", "Disappearance": "Desaparición",
+    "Physical assault": "Agresión física", "Threat / intimidation": "Amenaza / intimidación",
+    "Online harassment / cyberattack": "Acoso en línea / ciberataque",
+    "Surveillance / spying": "Vigilancia / espionaje", "Judicial harassment": "Acoso judicial",
+    "Arbitrary detention": "Detención arbitraria",
+    "Equipment confiscation or destruction": "Confiscación o destrucción de equipo",
+    "Raid on home or office": "Allanamiento de vivienda u oficina", "Other": "Otro",
+    # perpetrators
+    "Organized crime": "Crimen organizado", "State actor (authorities)": "Actor estatal (autoridades)",
+    "Political actor": "Actor político", "Private actor": "Actor privado",
+    "Unknown": "Desconocido",
+    # statuses
+    "Confirmed": "Confirmado", "Unconfirmed": "No confirmado",
+    "Under investigation": "En investigación", "Pending": "Pendiente", "In Progress": "En curso",
+    # gender / GBV / vulnerable groups / targets
+    "Unspecified": "No especificado", "Female": "Mujer", "Male": "Hombre", "Non-binary": "No binario",
+    "Yes": "Sí", "No": "No",
+    "Suspected / Under investigation": "Sospechoso / En investigación",
+    "None / Unspecified": "Ninguno / No especificado", "Indigenous community": "Comunidad indígena",
+    "Afro-descendant": "Afrodescendiente", "LGBTQ+": "LGBTQ+",
+    "Community / rural radio": "Radio comunitaria / rural",
+    "Journalist": "Periodista", "News Outlet": "Medio de comunicación",
+    # roles / beats
+    "Reporter": "Reportero/a", "Editor": "Editor/a", "Founder": "Fundador/a", "Owner": "Propietario/a",
+    "Photojournalist": "Fotoperiodista", "Columnist": "Columnista", "Freelancer": "Freelance", "Other": "Otro",
+    "Crime / Nota Roja": "Nota roja / crimen", "Politics": "Política", "Corruption": "Corrupción",
+    "Human Rights": "Derechos humanos", "Local News": "Noticias locales",
+    "Courts": "Tribunales", "Economy": "Economía",
+    # filter / grouping labels
+    "All years": "Todos los años", "All states": "Todos los estados", "All types": "Todos los tipos",
+    "All perpetrators": "Todos los perpetradores", "All statuses": "Todos los estatus",
+    "All targets & groups": "Todos los objetivos y grupos",
+    "News Outlets only": "Solo medios de comunicación", "Female journalists": "Periodistas mujeres",
+    "Gender-based violence": "Violencia de género",
+    "State": "Estado", "Attack type": "Tipo de ataque", "Year": "Año", "Perpetrator": "Perpetrador",
+    "Verification status": "Estatus de verificación", "Media outlet": "Medio de comunicación",
+    "(none)": "(ninguno)",
+    # chart sub-selector labels
+    "State × Attack Type": "Estado × Tipo de ataque",
+    "Perpetrator × Attack Type": "Perpetrador × Tipo de ataque",
+    "Verification & CPJ/CARTA Gaps": "Brechas de verificación y CPJ/CARTA",
+    "Vulnerability by Beat": "Vulnerabilidad por cobertura",
+    "Vulnerability by Role": "Vulnerabilidad por rol",
+    "Gender & GBV breakdown": "Desglose por género y VdG",
+    "Vulnerable groups & target types": "Grupos vulnerables y tipos de objetivo",
+}
+STRUCT_ES_REV = {v: k for k, v in STRUCT_ES.items()}
+
+# Static UI label translations (buttons, headers, KPI captions, form labels...).
+# Applied by tree-walking widgets on language switch; values are bidirectional.
+UI_ES = {
+    "Mexico Press Attacks Tracker": "Rastreador de Ataques a la Prensa en México",
+    "Local, private database of attacks against journalists in Mexico. Data stays on this device in incidents.db - nothing is sent anywhere.":
+        "Base de datos local y privada de ataques contra periodistas en México. Los datos permanecen en este dispositivo en incidents.db: no se envía nada a ningún lado.",
+    "Dark mode": "Modo oscuro", "Records": "Registros", "Overview": "Vista general",
+    "Total incidents": "Incidentes totales", "Killings": "Asesinatos",
+    "Disappearances": "Desapariciones", "Last 12 months": "Últimos 12 meses", "Confirmed": "Confirmados",
+    "Date": "Fecha", "Journalist": "Periodista", "Outlet": "Medio", "Attack": "Ataque",
+    "State": "Estado", "Status": "Estatus", "Source": "Fuente",
+    "Search name, outlet, place, notes...": "Buscar nombre, medio, lugar, notas...",
+    "Clear": "Limpiar", "Edit selected": "Editar seleccionado", "Delete selected": "Eliminar seleccionado",
+    "Open source link": "Abrir enlace fuente", "View Case File": "Ver expediente",
+    "Export JSON": "Exportar JSON", "Export CSV": "Exportar CSV", "Import JSON...": "Importar JSON...",
+    "Load 3 sample records": "Cargar 3 registros de ejemplo",
+    "No records yet - add one in the form or load samples.":
+        "Sin registros aún: agrega uno en el formulario o carga ejemplos.",
+    "Add an incident": "Agregar un incidente", "Edit incident": "Editar incidente",
+    "Save incident": "Guardar incidente", "Save changes": "Guardar cambios", "Cancel edit": "Cancelar edición",
+    "Date (YYYY-MM-DD) *": "Fecha (AAAA-MM-DD) *", "State *": "Estado *",
+    "Municipality / city": "Municipio / ciudad", "Target type *": "Tipo de objetivo *",
+    "Journalist / media worker *": "Periodista / trabajador de medios *",
+    "News outlet name *": "Nombre del medio de comunicación *", "Media outlet": "Medio de comunicación",
+    "Role": "Rol", "Gender": "Género", "Gender-based violence involved?": "¿Hubo violencia de género?",
+    "Vulnerable group": "Grupo vulnerable", "Type of attack *": "Tipo de ataque *",
+    "Alleged perpetrator": "Presunto perpetrador", "Perpetrator details": "Detalles del perpetrador",
+    "Verification status": "Estatus de verificación", "CPJ documented (this incident)": "Documentado por CPJ (este incidente)",
+    "CARTA ID (this incident, optional)": "ID CARTA (este incidente, opcional)",
+    "Source (news article URL)": "Fuente (URL del artículo)", "Notes / description": "Notas / descripción",
+    "e.g. Veracruz, Tijuana, Chilpancingo": "p. ej. Veracruz, Tijuana, Chilpancingo",
+    "e.g. Diario de Veracruz, freelance": "p. ej. Diario de Veracruz, freelance",
+    "e.g. reporter, photographer, editor, fixer": "p. ej. reportero, fotógrafo, editor, fixer",
+    "e.g. municipal police, Gulf Cartel, unknown": "p. ej. policía municipal, Cártel del Golfo, desconocido",
+    "e.g. CARTA-2024-001": "p. ej. CARTA-2024-001",
+    "Year": "Año", "Attack type": "Tipo de ataque", "Perpetrator": "Perpetrador", "Status": "Estatus",
+    "Group by": "Agrupar por", "Reset filters": "Restablecer filtros",
+    "Save chart as PNG (300 DPI)": "Guardar gráfico como PNG (300 DPI)",
+    "Show municipal hotspots": "Mostrar puntos críticos municipales",
+    "Bar chart": "Gráfico de barras", "Pie chart": "Gráfico circular", "Mexico map": "Mapa de México",
+    "Timeline": "Línea de tiempo", "Heatmap": "Mapa de calor", "Escalation": "Escalada",
+    "Gaps & Roles": "Brechas y roles", "Line graph": "Gráfico de líneas", "Bubble chart": "Gráfico de burbujas",
+    "Mode:": "Modo:", "Matrix:": "Matriz:", "Y axis:": "Eje Y:",
+    "About / Credits": "Acerca de / Créditos",
+    "Case File — ": "Expediente — ", "Outlet Case File — ": "Expediente de medio — ",
+    "Portrait & Documentation": "Retrato y documentación", "Documented by CPJ": "Documentado por CPJ",
+    "CARTA entry": "Entrada CARTA", "CARTA ID": "ID CARTA", "Journalist Profile": "Perfil del periodista",
+    "Name": "Nombre", "Age / Birth Year": "Edad / Año de nacimiento", "City": "Ciudad",
+    "Outlet": "Medio", "Role": "Rol", "Beat": "Cobertura", "Short Bio": "Bio corta",
+    "Upload / Change Photo...": "Subir / Cambiar foto...", "Incident Timeline (chronological)": "Línea de tiempo de incidentes (cronológica)",
+    "No incidents recorded for this journalist yet.": "Aún no hay incidentes registrados para este periodista.",
+    "Relevant Articles": "Artículos relevantes", "Paste news article URL...": "Pega la URL del artículo...",
+    "Add Article": "Agregar artículo", "No articles linked yet.": "Aún no hay artículos vinculados.",
+    "Edit": "Editar", "Delete": "Eliminar", "Fetching...": "Obteniendo...",
+    "Save Profile": "Guardar perfil", "Save Case File as PDF...": "Guardar expediente como PDF...",
+    "Print Case File": "Imprimir expediente", "Close": "Cerrar",
+    "Article headline:": "Titular del artículo:", "Outlet / site name:": "Medio / nombre del sitio:",
+    "Perpetrator:": "Perpetrador:", "CPJ:": "CPJ:", "CARTA:": "CARTA:", "Target:": "Objetivo:",
+    "Gender:": "Género:", "GBV:": "VdG:", "Group:": "Grupo:",
+    "No outlet / role set": "Sin medio / rol asignado", "Page": "Página",
+    # PDF dossier template strings
+    "Journalist Case File": "Expediente del periodista", "Incident history (chronological)": "Historial de incidentes (cronológico)",
+    "No incidents recorded.": "Sin incidentes registrados.", "Linked articles": "Artículos vinculados",
+    "No articles linked.": "Sin artículos vinculados.", "Age / birth year": "Edad / año de nacimiento",
+    "CPJ documented": "Documentado por CPJ", "CARTA entry": "Entrada CARTA", "Bio": "Bio",
+}
+UI_ES_REV = {v: k for k, v in UI_ES.items()}
+
+
+def s_tr(v):
+    """Structured value -> display string in the active language."""
+    if LANG_MODE[0] == "es":
+        return STRUCT_ES.get(v, v)
+    return v
+
+
+def s_raw(v):
+    """Display string -> stored raw value (inverse of s_tr)."""
+    if LANG_MODE[0] == "es":
+        return STRUCT_ES_REV.get(v, v)
+    return v
+
+
+def ui_s(t):
+    """Bidirectional static-label translation for the active language."""
+    if not isinstance(t, str):
+        return t
+    if LANG_MODE[0] == "es":
+        return UI_ES.get(t, t)
+    return UI_ES_REV.get(t, t)
+
+
+def cset(cbo, raw):
+    """Set a combo to a raw (stored-language) value, displaying it translated."""
+    cbo.set(s_tr(raw))
+
+
+def craw(cbo):
+    """Read a combo's current value back as the raw stored-language value."""
+    return s_raw(cbo.get())
+
+
+def combo_relang(cbo):
+    """Idempotently translate a combo's value list for display, remembering
+    the raw values so repeated EN|ES switches never double-translate."""
+    try:
+        if not hasattr(cbo, "_raw_values"):
+            cbo._raw_values = [s_raw(v) for v in list(cbo.cget("values"))]
+            cbo._raw_cur = s_raw(cbo.get())
+        vals = [s_tr(v) for v in cbo._raw_values]
+        cbo.configure(values=vals)
+        cur = s_tr(getattr(cbo, "_raw_cur", ""))
+        cbo.set(cur if cur in vals else (vals[0] if vals else ""))
+    except Exception:
+        pass
+
+
+def translate_tree(widget):
+    """Recursively translate static text/placeholder of every child widget
+    whose current string is a known UI label (bidirectional, idempotent)."""
+    try:
+        kids = widget.winfo_children()
+    except Exception:
+        return
+    for w in kids:
+        is_combo = False
+        try:
+            is_combo = w.__class__.__name__ == "CTkComboBox"
+        except Exception:
+            pass
+        if is_combo:
+            combo_relang(w)
+        else:
+            try:
+                t = w.cget("text")
+                if isinstance(t, str) and t:
+                    nt = ui_s(t)
+                    if nt != t:
+                        w.configure(text=nt)
+            except Exception:
+                pass
+            try:
+                ph = w.cget("placeholder_text")
+                if isinstance(ph, str) and ph:
+                    nph = ui_s(ph)
+                    if nph != ph:
+                        w.configure(placeholder_text=nph)
+            except Exception:
+                pass
+        translate_tree(w)
+
+
+# --- language auto-detection for narrative text (offline, heuristic) ---
+_ES_WORDS = {"el", "la", "los", "las", "de", "del", "que", "en", "un", "una", "por", "con",
+             "para", "su", "se", "es", "son", "fue", "ha", "han", "al", "lo", "más", "como",
+             "pero", "sus", "le", "les", "este", "esta", "estos", "estas", "todo", "toda",
+             "también", "muy", "sin", "sobre", "entre", "hasta", "desde", "cuando", "donde",
+             "porque", "qué", "quién", "cómo", "cuándo", "cada", "ante", "tras", "hacia"}
+_EN_WORDS = {"the", "and", "was", "were", "of", "to", "in", "for", "with", "on", "at", "by",
+             "is", "are", "he", "she", "they", "it", "his", "her", "their", "after", "while",
+             "during", "over", "under", "not", "but", "said", "says", "according", "police",
+             "authorities", "this", "that", "there", "were", "been", "has", "have"}
+
+
+def detect_lang(text):
+    """Best-effort source-language detection for a narrative string."""
+    words = re.findall(r"[a-zA-ZáéíóúñÁÉÍÓÚÑ]+", (text or "").lower())
+    if not words:
+        return LANG_MODE[0]
+    es = sum(1 for w in words if w in _ES_WORDS or any(c in w for c in "áéíóúñ¿¡"))
+    en = sum(1 for w in words if w in _EN_WORDS)
+    return "es" if es > en else "en"
+
+
+# --- lazy argostranslate engine (loaded only on first real translation) ---
+_ARGOS = {"loaded": False, "ok": False, "pair": {}}
+
+
+def _load_argos():
+    if _ARGOS["loaded"]:
+        return _ARGOS["ok"]
+    _ARGOS["loaded"] = True
+    try:
+        import argostranslate.translate as at
+        try:
+            # point MiniSBD's model cache at the bundled argos_data folder
+            from minisbd import models as _mm
+            _mm.cache_dir = os.path.join(_app_base(), "argos_data", "argos-translate", "minisbd")
+        except Exception:
+            pass
+        langs = at.get_installed_languages()
+        by_code = {l.code: l for l in langs}
+        if "en" in by_code and "es" in by_code:
+            _ARGOS["pair"][("en", "es")] = by_code["en"].get_translation(by_code["es"])
+            _ARGOS["pair"][("es", "en")] = by_code["es"].get_translation(by_code["en"])
+            _ARGOS["ok"] = bool(_ARGOS["pair"])
+    except Exception:
+        _ARGOS["ok"] = False
+    return _ARGOS["ok"]
+
+
+def cache_get(con, text, target):
+    row = con.execute("SELECT translated_text FROM translation_cache WHERE source_hash=? AND target_lang=?",
+                      (_text_hash(text), target)).fetchone()
+    return row["translated_text"] if row else None
+
+
+def cache_put(con, text, target, translated):
+    con.execute("INSERT OR REPLACE INTO translation_cache (source_hash, target_lang, translated_text) "
+                "VALUES (?,?,?)", (_text_hash(text), target, translated))
+    con.commit()
+
+
+def cache_put_field(con, table, row_id, base, target, translated):
+    """Also store the translation in the row's per-column cache (notes_es etc.)."""
+    try:
+        con.execute(f"UPDATE {table} SET {base}_{target}=? WHERE id=?", (translated, row_id))
+        con.commit()
+    except Exception:
+        pass
+
+
+def translate_text(con, text, target):
+    """Translate narrative text to `target` ("en"/"es"), offline. Cache-first.
+    Returns (display_text, was_translated). Original text is never modified."""
+    if not (text or "").strip():
+        return text, False
+    src = detect_lang(text)
+    if src == target:
+        return text, False
+    cached = cache_get(con, text, target)
+    if cached is not None:
+        return cached, True
+    if not _load_argos():
+        return text, False
+    tr = _ARGOS["pair"].get((src, target))
+    if tr is None:
+        return text, False
+    try:
+        out = tr.translate(text)
+    except Exception:
+        return text, False
+    if not out:
+        return text, False
+    cache_put(con, text, target, out)
+    return out, True
+
+
+def narr_badge():
+    """Subtle indicator shown next to auto-translated narrative text."""
+    return "(Traducido)" if LANG_MODE[0] == "es" else "(Translated)"
+
+
 # Offline coordinates (lon, lat) of major Mexican municipalities for the hotspot overlay
 MUNI_COORDS = {
     "Ciudad de México": (-99.1332, 19.4326), "Guadalajara": (-103.3496, 20.6597),
@@ -902,6 +1290,36 @@ def run_selftest():
     from pathlib import Path
     outlet, title = fetch_article_metadata(Path(tmp).as_uri())
     check("og:site_name/og:title extraction", outlet == "TestOutlet" and title == "Test Headline")
+    # --- offline translation cache / schema ---
+    check("translation_cache table exists", "translation_cache" in tables or
+          "translation_cache" in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()})
+    cols = {r[1] for r in con.execute("PRAGMA table_info(incidents)").fetchall()}
+    check("incidents narrative cache cols", {"notes_en", "notes_es", "perp_details_en", "perp_details_es"} <= cols)
+    jcols = {r[1] for r in con.execute("PRAGMA table_info(journalists)").fetchall()}
+    check("journalists bio cache cols", {"bio_en", "bio_es"} <= jcols)
+    acols = {r[1] for r in con.execute("PRAGMA table_info(journalist_articles)").fetchall()}
+    check("articles title cache cols", {"title_en", "title_es"} <= acols)
+    check("detect_lang en", detect_lang("The journalist was threatened by phone after publishing.") == "en")
+    check("detect_lang es", detect_lang("El periodista recibió una amenaza telefónica tras publicar la nota.") == "es")
+    cache_put(con, "Hello world.", "es", "Hola mundo.")
+    check("translation_cache roundtrip", cache_get(con, "Hello world.", "es") == "Hola mundo.")
+    con.execute("DELETE FROM translation_cache WHERE source_hash=?", (_text_hash("Hello world."),))
+    con.commit()
+    txt, was = translate_text(con, "Hello world.", "en")   # source already en -> untouched
+    check("translate same-lang is identity", txt == "Hello world." and not was)
+    if _load_argos():
+        out, was2 = translate_text(con, "The journalist was attacked in the city.", "es")
+        check("argos offline en->es runs", was2 and out and out != "The journalist was attacked in the city.")
+        check("argos result cached", cache_get(con, "The journalist was attacked in the city.", "es") == out)
+        out2, was3 = translate_text(con, "El periodista fue atacado en la ciudad.", "en")
+        check("argos offline es->en runs", was3 and out2 and out2 != "El periodista fue atacado en la ciudad.")
+    else:
+        check("argos offline en->es runs", False)
+    # editing a record invalidates its cached translation
+    cache_put(con, "will-be-edited-src", "es", "cached-es")
+    _drop_cached_translations(con, "will-be-edited-src")
+    con.commit()
+    check("edit invalidates translation cache", cache_get(con, "will-be-edited-src", "es") is None)
     ok = all(c for _, c in results)
     lines = [("PASS " if passed else "FAIL ") + name for name, passed in results]
     lines.append("SELFTEST " + ("OK" if ok else "FAILED"))
@@ -1147,7 +1565,7 @@ def build_gui():
                 w.bind("<MouseWheel>", self._wheel)
 
         def set_sort_indicator(self, key, asc):
-            titles = {c[0]: c[1] for c in self.COLS}
+            titles = {c[0]: ui_s(c[1]) for c in self.COLS}
             for k, lbl in self.head_lbls.items():
                 if k == key:
                     lbl.configure(text=titles[k] + (" ▲" if asc else " ▼"))
@@ -1199,9 +1617,9 @@ def build_gui():
                 "date": rec["date"], "victim": rec["victim"],
                 # outlet-targeted attacks show "—" in the Outlet column (name lives in Journalist/Target)
                 "outlet": "—" if is_outlet_target else (rec["outlet"] or "—"),
-                "type": rec["type"],
+                "type": s_tr(rec["type"]),
                 "state": rec["state"] + ((" - " + rec["municipality"]) if rec["municipality"] else ""),
-                "status": rec["status"],
+                "status": s_tr(rec["status"]),
                 "source": "link" if rec["source"] else "",
             }
             cells = []
@@ -1410,13 +1828,14 @@ def build_gui():
             self.con = app.con
             self.jid = jid
             self.j = get_journalist(self.con, jid)
+            self._narr_queued = set()   # in-flight async narrative translations
             self.configure(fg_color=PAGE_BG)
             apply_icon(self)
             # outlet-targeted rows open an outlet-tailored dossier
             incs0 = incidents_for_journalist(self.con, self.j["name"])
             self.is_outlet = bool(incs0) and all(
                 (r.get("target_type") or "Journalist") == "News Outlet" for r in incs0)
-            self.title(("Outlet Case File — " if self.is_outlet else "Case File — ") + (self.j["name"] or ""))
+            self.title((ui_s("Outlet Case File — ") if self.is_outlet else ui_s("Case File — ")) + (self.j["name"] or ""))
             self.geometry("960x820")
             self.minsize(800, 600)
             # no .resizable()/.transient() here - see open_case_file_by_name note
@@ -1442,12 +1861,12 @@ def build_gui():
             bar._mpt_role = "card"
             bar.pack(side="bottom", fill="x")
             bar.pack_propagate(False)
-            make_primary_btn(bar, "Save Profile", PRIMARY_CRIMSON, PRIMARY_CRIMSON_HOVER,
+            make_primary_btn(bar, ui_s("Save Profile"), PRIMARY_CRIMSON, PRIMARY_CRIMSON_HOVER,
                              height=30, command=self.save_profile).pack(side="left", padx=(12, 6), pady=10)
-            make_primary_btn(bar, "Save Case File as PDF...", PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
+            make_primary_btn(bar, ui_s("Save Case File as PDF..."), PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
                              height=30, command=self.save_pdf).pack(side="left", padx=6, pady=10)
-            make_secondary_btn(bar, "Print Case File", height=30, command=self.print_pdf).pack(side="left", padx=6, pady=10)
-            make_secondary_btn(bar, "Close", height=30, command=self.destroy).pack(side="right", padx=12, pady=10)
+            make_secondary_btn(bar, ui_s("Print Case File"), height=30, command=self.print_pdf).pack(side="left", padx=6, pady=10)
+            make_secondary_btn(bar, ui_s("Close"), height=30, command=self.destroy).pack(side="right", padx=12, pady=10)
 
             # ---- scrollable body ----
             scroll = ctk.CTkScrollableFrame(self, fg_color=T2("page"))
@@ -1465,7 +1884,7 @@ def build_gui():
             return c
 
         def _pill(self, parent, text):
-            val = text.split(": ", 1)[-1]
+            val = s_raw(text.split(": ", 1)[-1])
             bg, fg = DP2.get(val, (T2("border"), T2("track_text")))
             p = ctk.CTkFrame(parent, fg_color=bg, corner_radius=999, height=24)
             ctk.CTkLabel(p, text=text, text_color=fg,
@@ -1474,12 +1893,12 @@ def build_gui():
 
         def _refresh_banner(self):
             sub = " · ".join(x for x in [self.j.get("outlet"), self.j.get("role_title")] if x) \
-                or "No outlet / role set"
+                or ui_s("No outlet / role set")
             self.banner_sub.configure(text=sub)
             for w in self.pills_wrap.winfo_children():
                 w.destroy()
-            self._pill(self.pills_wrap, "CPJ: " + (self.j.get("cpj_documented") or "No")).pack(side="left", padx=4)
-            self._pill(self.pills_wrap, "CARTA: " + (self.j.get("carta_entry") or "No")).pack(side="left", padx=4)
+            self._pill(self.pills_wrap, ui_s("CPJ:") + " " + s_tr(self.j.get("cpj_documented") or "No")).pack(side="left", padx=4)
+            self._pill(self.pills_wrap, ui_s("CARTA:") + " " + s_tr(self.j.get("carta_entry") or "No")).pack(side="left", padx=4)
 
         # ----- upper: portrait card + profile card -----
         def _build_upper(self, parent):
@@ -1487,7 +1906,7 @@ def build_gui():
             upper.pack(fill="x", pady=(0, 10))
             left = self._card(upper)
             left.pack(side="left", fill="y", padx=(0, 8))
-            ctk.CTkLabel(left, text="Portrait & Documentation",
+            ctk.CTkLabel(left, text=ui_s("Portrait & Documentation"),
                          font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
             self.portrait_box = ctk.CTkFrame(left, width=160, height=190, fg_color=T2("portrait_bg"), corner_radius=8)
             self.portrait_box._mpt_role = "portrait"
@@ -1496,17 +1915,17 @@ def build_gui():
             self.photo_lbl = ctk.CTkLabel(self.portrait_box, text="")
             self.photo_lbl.place(relx=0.5, rely=0.5, anchor="center")
             self._ph_img = make_placeholder_portrait()
-            make_secondary_btn(left, "Upload / Change Photo...", height=28,
+            make_secondary_btn(left, ui_s("Upload / Change Photo..."), height=28,
                                command=self.upload_photo).pack(padx=12, pady=6)
             self.pf = {}
             for label, key, kind, values in [
-                    ("Documented by CPJ", "cpj_documented", "combo", ["No", "Yes", "In Progress"]),
-                    ("CARTA entry", "carta_entry", "combo", ["No", "Yes"]),
-                    ("CARTA ID", "carta_id", "entry", "")]:
+                    (ui_s("Documented by CPJ"), "cpj_documented", "combo", ["No", "Yes", "In Progress"]),
+                    (ui_s("CARTA entry"), "carta_entry", "combo", ["No", "Yes"]),
+                    (ui_s("CARTA ID"), "carta_id", "entry", "")]:
                 ctk.CTkLabel(left, text=label, anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
                 if kind == "combo":
-                    w = ctk.CTkComboBox(left, values=values, width=180)
-                    w.set(self.j.get(key) or values[0])
+                    w = ctk.CTkComboBox(left, values=[s_tr(v) for v in values], width=180)
+                    cset(w, self.j.get(key) or values[0])
                 else:
                     w = ctk.CTkEntry(left, width=180)
                     w.insert(0, self.j.get(key) or "")
@@ -1515,22 +1934,22 @@ def build_gui():
 
             right = self._card(upper)
             right.pack(side="left", fill="both", expand=True)
-            ctk.CTkLabel(right, text="Journalist Profile",
+            ctk.CTkLabel(right, text=ui_s("Journalist Profile"),
                          font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
             grid = ctk.CTkFrame(right, fg_color="transparent")
             grid.pack(fill="x", padx=12)
-            specs = [("Name", "name", "entry", ""), ("Age / Birth Year", "age", "entry", ""),
-                     ("City", "city", "entry", ""), ("State", "state", "combo", STATES),
-                     ("Outlet", "outlet", "entry", ""), ("Role", "role_title", "combo", ROLES),
-                     ("Gender", "gender", "combo", GENDERS),
-                     ("Vulnerable group", "vulnerable_group", "combo", VULN_GROUPS),
-                     ("Beat", "beat", "combo", BEATS)]
+            specs = [(ui_s("Name"), "name", "entry", ""), (ui_s("Age / Birth Year"), "age", "entry", ""),
+                     (ui_s("City"), "city", "entry", ""), (ui_s("State"), "state", "combo", STATES),
+                     (ui_s("Outlet"), "outlet", "entry", ""), (ui_s("Role"), "role_title", "combo", ROLES),
+                     (ui_s("Gender"), "gender", "combo", GENDERS),
+                     (ui_s("Vulnerable group"), "vulnerable_group", "combo", VULN_GROUPS),
+                     (ui_s("Beat"), "beat", "combo", BEATS)]
             for i, (label, key, kind, values) in enumerate(specs):
                 r, c = divmod(i, 2)
                 ctk.CTkLabel(grid, text=label, anchor="w").grid(row=r, column=2 * c, sticky="w", padx=(0, 4), pady=3)
                 if kind == "combo":
-                    w = ctk.CTkComboBox(grid, values=values, width=200)
-                    w.set(self.j.get(key) or (values[0] if values else ""))
+                    w = ctk.CTkComboBox(grid, values=[s_tr(v) for v in values], width=200)
+                    cset(w, self.j.get(key) or (values[0] if values else ""))
                 else:
                     w = ctk.CTkEntry(grid, width=200)
                     w.insert(0, self.j.get(key) or "")
@@ -1538,10 +1957,18 @@ def build_gui():
                 self.pf[key] = w
             grid.grid_columnconfigure(1, weight=1)   # stretch smoothly when maximized
             grid.grid_columnconfigure(3, weight=1)
-            ctk.CTkLabel(right, text="Short Bio", anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
+            ctk.CTkLabel(right, text=ui_s("Short Bio"), anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
             self.pf["bio"] = ctk.CTkTextbox(right, height=80)
-            self.pf["bio"].pack(fill="x", padx=12, pady=(0, 10))
+            self.pf["bio"].pack(fill="x", padx=12, pady=(0, 4))
+            # the bio textbox ALWAYS holds the original text (edit field);
+            # a translated read-only preview with a badge is shown beneath it
             self.pf["bio"].insert("1.0", self.j.get("bio") or "")
+            self.bio_preview = ctk.CTkLabel(right, text="", anchor="w", justify="left",
+                                            wraplength=560, text_color=T2("ink_soft"),
+                                            font=ctk.CTkFont(size=10, italic=True))
+            self.bio_preview._mpt_role = "soft"
+            self.bio_preview.pack(anchor="w", padx=12, pady=(0, 10))
+            self._refresh_bio_preview()
 
         def load_photo(self):
             fn = self.j.get("photo_filename")
@@ -1572,22 +1999,96 @@ def build_gui():
         def save_profile(self):
             for key, w in self.pf.items():
                 if isinstance(w, ctk.CTkTextbox):
-                    self.j[key] = w.get("1.0", "end").strip()
+                    self.j[key] = w.get("1.0", "end").strip()   # original text, never the translation
                 elif isinstance(w, ctk.CTkComboBox):
-                    self.j[key] = w.get()
+                    self.j[key] = craw(w)
                 else:
                     self.j[key] = w.get().strip()
             upsert_journalist(self.con, self.j)
-            self.title("Case File — " + (self.j["name"] or ""))
-            self.banner_name.configure(text=self.j["name"] or "Journalist")
+            self.title(ui_s("Case File — ") + (self.j["name"] or ""))
+            self.banner_name.configure(text=self.j["name"] or ui_s("Journalist"))
             self._refresh_banner()
+            self._refresh_bio_preview()
             messagebox.showinfo("Profile saved", "Journalist profile saved.")
+
+        # ----- offline narrative translation (cache-first, async for misses) -----
+        def _narr_set(self, label, raw, table=None, rowid=None, base=None):
+            """Show `raw` in the active language: original immediately if same
+            language, cached translation instantly, otherwise original now and
+            the model translation is filled in by a background thread (with a
+            subtle Translated/Traducido badge). The DB original is never touched."""
+            target = LANG_MODE[0]
+            if not (raw or "").strip():
+                try:
+                    label.configure(text="")
+                except Exception:
+                    pass
+                return
+            if detect_lang(raw) == target:
+                try:
+                    label.configure(text=raw)
+                except Exception:
+                    pass
+                return
+            cached = cache_get(self.con, raw, target)
+            if cached is not None:
+                try:
+                    label.configure(text=cached + " " + narr_badge())
+                except Exception:
+                    pass
+                return
+            try:
+                label.configure(text=raw)   # original right away
+            except Exception:
+                pass
+            key = _text_hash(raw) + "|" + target
+            if key in self._narr_queued:
+                return
+            self._narr_queued.add(key)
+
+            def work():
+                out, was = translate_text(self.con, raw, target)
+                if was and table and rowid and base:
+                    cache_put_field(self.con, table, rowid, base, target, out)
+
+                def done():
+                    self._narr_queued.discard(key)
+                    try:
+                        if label.winfo_exists():
+                            label.configure(text=(out + " " + narr_badge()) if was else raw)
+                    except Exception:
+                        pass
+                try:
+                    self.after(0, done)
+                except Exception:
+                    pass
+            threading.Thread(target=work, daemon=True).start()
+
+        def _refresh_bio_preview(self):
+            """Read-only translated preview of the Short Bio (the textbox itself
+            always keeps the original text for editing)."""
+            raw = self.j.get("bio") or ""
+            if not raw.strip() or detect_lang(raw) == LANG_MODE[0]:
+                self.bio_preview.configure(text="")
+                return
+            self._narr_set(self.bio_preview, raw, "journalists", self.jid, "bio")
+
+        def apply_lang(self):
+            """Live EN|ES switch for an open dossier: static labels + combos in
+            place, structured values re-rendered, narrative fields translated."""
+            translate_tree(self)
+            self._refresh_banner()
+            self.render_timeline()
+            self.render_articles()
+            self._refresh_bio_preview()
+            self.title((ui_s("Outlet Case File — ") if self.is_outlet else ui_s("Case File — "))
+                       + (self.j["name"] or ""))
 
         # ----- incident timeline card -----
         def _build_timeline_card(self, parent):
             card = self._card(parent)
             card.pack(fill="x", pady=(0, 10))
-            ctk.CTkLabel(card, text="Incident Timeline (chronological)",
+            ctk.CTkLabel(card, text=ui_s("Incident Timeline (chronological)"),
                          font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
             self.tl_inner = ctk.CTkFrame(card, fg_color="transparent")
             self.tl_inner.pack(fill="x", padx=12, pady=(0, 10))
@@ -1613,7 +2114,7 @@ def build_gui():
                 w.destroy()
             incs = incidents_for_journalist(self.con, self.j["name"])
             if not incs:
-                ctk.CTkLabel(self.tl_inner, text="No incidents recorded for this journalist yet.",
+                ctk.CTkLabel(self.tl_inner, text=ui_s("No incidents recorded for this journalist yet."),
                              anchor="w").pack(anchor="w", pady=4)
             for r in incs:
                 sub = ctk.CTkFrame(self.tl_inner, fg_color=T2("sub"), corner_radius=8)
@@ -1631,22 +2132,29 @@ def build_gui():
                 ctk.CTkLabel(hrow, text=r["date"],
                              font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
                 badge = ctk.CTkFrame(hrow, fg_color=bbg, corner_radius=999)
-                ctk.CTkLabel(badge, text=r["type"],
+                ctk.CTkLabel(badge, text=s_tr(r["type"]),
                              text_color=bfg,
                              font=ctk.CTkFont(size=9, weight="bold")).pack(padx=8, pady=1)
                 badge.pack(side="left", padx=8)
-                meta = (f"{r['municipality'] or '—'}, {r['state']}  ·  Perpetrator: {r['perpetrator'] or '—'}"
-                        + (f" ({r['perpetratorDetail']})" if r["perpetratorDetail"] else "")
-                        + f"  ·  Status: {r['status']}  ·  CPJ: {r['cpj_documented'] or 'Pending'}"
-                        + (f"  ·  CARTA: {r['carta_id']}" if r["carta_id"] else "")
-                        + f"  ·  Target: {r.get('target_type') or 'Journalist'}"
-                        + (f"  ·  Gender: {r.get('gender')}" if (r.get('gender') or 'Unspecified') != 'Unspecified' else "")
-                        + (f"  ·  GBV: {r.get('gender_violence')}" if (r.get('gender_violence') or 'No') != 'No' else "")
-                        + (f"  ·  Group: {r.get('vulnerable_group')}" if (r.get('vulnerable_group') or 'None / Unspecified') != 'None / Unspecified' else ""))
+                meta = (f"{r['municipality'] or '—'}, {r['state']}  ·  {ui_s('Perpetrator:')} {s_tr(r['perpetrator'] or '—')}"
+                        + f"  ·  {ui_s('Status')}: {s_tr(r['status'])}  ·  {ui_s('CPJ:')} {s_tr(r['cpj_documented'] or 'Pending')}"
+                        + (f"  ·  {ui_s('CARTA:')} {r['carta_id']}" if r["carta_id"] else "")
+                        + f"  ·  {ui_s('Target:')} {s_tr(r.get('target_type') or 'Journalist')}"
+                        + (f"  ·  {ui_s('Gender:')} {s_tr(r.get('gender'))}" if (r.get('gender') or 'Unspecified') != 'Unspecified' else "")
+                        + (f"  ·  {ui_s('GBV:')} {s_tr(r.get('gender_violence'))}" if (r.get('gender_violence') or 'No') != 'No' else "")
+                        + (f"  ·  {ui_s('Group:')} {s_tr(r.get('vulnerable_group'))}" if (r.get('vulnerable_group') or 'None / Unspecified') != 'None / Unspecified' else ""))
                 ctk.CTkLabel(body, text=meta, anchor="w", wraplength=700).pack(anchor="w", pady=(2, 0))
+                if r["perpetratorDetail"]:
+                    pd = ctk.CTkLabel(body, text="", anchor="w", wraplength=700, justify="left",
+                                      text_color=T2("ink_soft"), font=ctk.CTkFont(size=10, italic=True))
+                    pd._mpt_role = "soft"
+                    pd.pack(anchor="w", pady=(2, 0))
+                    self._narr_set(pd, r["perpetratorDetail"], "incidents", r["id"], "perp_details")
                 if r["notes"]:
-                    ctk.CTkLabel(body, text=r["notes"], anchor="w", wraplength=700,
-                                 justify="left").pack(anchor="w", pady=(2, 0))
+                    nl = ctk.CTkLabel(body, text="", anchor="w", wraplength=700,
+                                      justify="left")
+                    nl.pack(anchor="w", pady=(2, 0))
+                    self._narr_set(nl, r["notes"], "incidents", r["id"], "notes")
                 if r["source"]:
                     l = tk.Label(body, text=r["source"], fg=BURGUNDY, cursor="hand2", anchor="w",
                                  font=("Segoe UI", 9, "underline"))
@@ -1657,13 +2165,13 @@ def build_gui():
         def _build_articles_card(self, parent):
             card = self._card(parent)
             card.pack(fill="x", pady=(0, 10))
-            ctk.CTkLabel(card, text="Relevant Articles",
+            ctk.CTkLabel(card, text=ui_s("Relevant Articles"),
                          font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
             row = ctk.CTkFrame(card, fg_color="transparent")
             row.pack(fill="x", padx=12, pady=(0, 6))
-            self.article_url = ctk.CTkEntry(row, placeholder_text="Paste news article URL...", width=520)
+            self.article_url = ctk.CTkEntry(row, placeholder_text=ui_s("Paste news article URL..."), width=520)
             self.article_url.pack(side="left", padx=(0, 6))
-            self.add_btn = make_primary_btn(row, "Add Article", PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
+            self.add_btn = make_primary_btn(row, ui_s("Add Article"), PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
                                             height=28, command=self.add_article_clicked)
             self.add_btn.pack(side="left")
             self.art_inner = ctk.CTkFrame(card, fg_color="transparent")
@@ -1675,7 +2183,7 @@ def build_gui():
                 w.destroy()
             arts = list_articles(self.con, self.jid)
             if not arts:
-                ctk.CTkLabel(self.art_inner, text="No articles linked yet.", anchor="w").pack(anchor="w", pady=4)
+                ctk.CTkLabel(self.art_inner, text=ui_s("No articles linked yet."), anchor="w").pack(anchor="w", pady=4)
             for a in arts:
                 row = ctk.CTkFrame(self.art_inner, fg_color=T2("sub"), corner_radius=8)
                 row._mpt_role = "sub"
@@ -1689,9 +2197,10 @@ def build_gui():
                                 wraplength=600, justify="left")
                 link.pack(side="left", fill="x", expand=True, pady=6)
                 link.bind("<Button-1>", lambda e, u=a["url"]: webbrowser.open(u))
-                make_secondary_btn(row, "Edit", width=56, height=26,
+                self._narr_set(link, a["article_title"] or "", "journalist_articles", a["id"], "title")
+                make_secondary_btn(row, ui_s("Edit"), width=56, height=26,
                                    command=lambda aid=a["id"]: self.edit_article(aid)).pack(side="right", padx=4, pady=4)
-                make_secondary_btn(row, "Delete", width=60, height=26,
+                make_secondary_btn(row, ui_s("Delete"), width=60, height=26,
                                    command=lambda aid=a["id"]: self.delete_article(aid)).pack(side="right", padx=(4, 8), pady=4)
 
         def add_article_clicked(self):
@@ -1700,7 +2209,7 @@ def build_gui():
                 return
             if not url.startswith("http"):
                 url = "https://" + url
-            self.add_btn.configure(state="disabled", text="Fetching...")
+            self.add_btn.configure(state="disabled", text=ui_s("Fetching..."))
 
             def work():
                 try:
@@ -1711,7 +2220,7 @@ def build_gui():
 
                 def done():
                     add_article(self.con, self.jid, url, outlet, title)
-                    self.add_btn.configure(state="normal", text="Add Article")
+                    self.add_btn.configure(state="normal", text=ui_s("Add Article"))
                     self.article_url.delete(0, "end")
                     self.render_articles()
                     if err:
@@ -1747,7 +2256,7 @@ def build_gui():
         # ----- PDF export / print -----
         def _dossier_data(self):
             return (self.j, incidents_for_journalist(self.con, self.j["name"]),
-                    list_articles(self.con, self.jid))
+                    list_articles(self.con, self.jid), self.con)
 
         def save_pdf(self):
             path = filedialog.asksaveasfilename(
@@ -1869,6 +2378,7 @@ def build_gui():
                 num.configure(font=ctk.CTkFont(size=16, weight="bold"))
             self.form_title.configure(font=ctk.CTkFont(size=12, weight="bold"))
             self.refresh()
+            self.relang_ui()   # apply the persisted EN|ES language to all labels/combos
             # open maximized by default
             try:
                 self.state("zoomed")
@@ -1999,8 +2509,8 @@ def build_gui():
             self.banner_title = ctk.CTkLabel(bar, text="Mexico Press Attacks Tracker", text_color="white",
                                              anchor="w", font=ctk.CTkFont(size=14, weight="bold"))
             self.banner_title.pack(anchor="w", padx=16, pady=(10, 0))
-            self.banner_sub = ctk.CTkLabel(bar, text="Local, private database of attacks against journalists in Mexico. "
-                                           "Data stays on this device in incidents.db - nothing is sent anywhere.",
+            self.banner_sub = ctk.CTkLabel(bar, text=ui_s("Local, private database of attacks against journalists in Mexico. "
+                                           "Data stays on this device in incidents.db - nothing is sent anywhere."),
                                            text_color="#94A3B8", anchor="w", wraplength=1100)
             self.banner_sub.pack(anchor="w", padx=16, pady=(0, 10))
 
@@ -2016,9 +2526,9 @@ def build_gui():
             wrap.pack(fill="x", padx=12, pady=10)
             self.stat_nums = {}
             # key, caption, 3px top accent bar color
-            cards = [("total", "Total incidents", "#334155"), ("killings", "Killings", "#991B1B"),
-                     ("disappearances", "Disappearances", "#B45309"), ("recent12", "Last 12 months", "#334155"),
-                     ("confirmed", "Confirmed", "#15803D")]
+            cards = [("total", ui_s("Total incidents"), "#334155"), ("killings", ui_s("Killings"), "#991B1B"),
+                     ("disappearances", ui_s("Disappearances"), "#B45309"), ("recent12", ui_s("Last 12 months"), "#334155"),
+                     ("confirmed", ui_s("Confirmed"), "#15803D")]
             for i, (key, caption, accent) in enumerate(cards):
                 card = ctk.CTkFrame(wrap, fg_color=T2("card"), corner_radius=10,
                                     border_width=1, border_color=T2("border"))
@@ -2044,7 +2554,7 @@ def build_gui():
                               font=ctk.CTkFont(size=10))
             cr._mpt_role = "muted"
             cr.pack(side="right", padx=(14, 8))   # breathing room between label and button
-            self.about_btn = make_secondary_btn(foot, "About / Credits", height=24,
+            self.about_btn = make_secondary_btn(foot, ui_s("About / Credits"), height=24,
                                                 font=ctk.CTkFont(size=10),
                                                 command=self.open_about)
             self.about_btn.pack(side="right")
@@ -2081,7 +2591,7 @@ def build_gui():
             form_outer._mpt_role = "card"
             form_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 10), pady=0)
             form_outer.grid_propagate(False)
-            self.form_title = ctk.CTkLabel(form_outer, text="Add an incident",
+            self.form_title = ctk.CTkLabel(form_outer, text=ui_s("Add an incident"),
                                            font=ctk.CTkFont(size=15, weight="bold"))
             self.form_title._mpt_role = "ink"
             self.form_title.pack(anchor="w", padx=14, pady=(12, 8))
@@ -2100,46 +2610,46 @@ def build_gui():
                 self.f[key] = widget
                 self.f_labels[key] = l
 
-            e = lambda ph="": ctk.CTkEntry(form, placeholder_text=ph)
-            field("date", "Date (YYYY-MM-DD) *", e("2024-05-01"))
-            cbo_state = ctk.CTkComboBox(form, values=STATES)
+            e = lambda ph="": ctk.CTkEntry(form, placeholder_text=ui_s(ph))
+            field("date", ui_s("Date (YYYY-MM-DD) *"), e("2024-05-01"))
+            cbo_state = ctk.CTkComboBox(form, values=[s_tr(s) for s in STATES])
             cbo_state.set("")
-            field("state", "State *", cbo_state)
-            field("municipality", "Municipality / city", e("e.g. Veracruz, Tijuana, Chilpancingo"))
+            field("state", ui_s("State *"), cbo_state)
+            field("municipality", ui_s("Municipality / city"), e("e.g. Veracruz, Tijuana, Chilpancingo"))
             # target type drives the conditional fields below
-            cbo_target = ctk.CTkComboBox(form, values=TARGET_TYPES,
+            cbo_target = ctk.CTkComboBox(form, values=[s_tr(t) for t in TARGET_TYPES],
                                          command=lambda _v: self._update_target_fields())
-            cbo_target.set("Journalist")
-            field("target_type", "Target type *", cbo_target)
-            field("victim", "Journalist / media worker *", e("Full name"))
-            field("outlet", "Media outlet", e("e.g. Diario de Veracruz, freelance"))
-            field("role", "Role", e("e.g. reporter, photographer, editor, fixer"))
-            cbo_gender = ctk.CTkComboBox(form, values=GENDERS,
+            cset(cbo_target, "Journalist")
+            field("target_type", ui_s("Target type *"), cbo_target)
+            field("victim", ui_s("Journalist / media worker *"), e("Full name"))
+            field("outlet", ui_s("Media outlet"), e("e.g. Diario de Veracruz, freelance"))
+            field("role", ui_s("Role"), e("e.g. reporter, photographer, editor, fixer"))
+            cbo_gender = ctk.CTkComboBox(form, values=[s_tr(g) for g in GENDERS],
                                          command=lambda _v: self._update_target_fields())
-            cbo_gender.set("Unspecified")
-            field("gender", "Gender", cbo_gender)
-            cbo_gbv = ctk.CTkComboBox(form, values=GBV_OPTIONS)
-            cbo_gbv.set("No")
-            field("gender_violence", "Gender-based violence involved?", cbo_gbv)
-            cbo_vuln = ctk.CTkComboBox(form, values=VULN_GROUPS)
-            cbo_vuln.set(VULN_GROUPS[0])
-            field("vulnerable_group", "Vulnerable group", cbo_vuln)
-            cbo_type = ctk.CTkComboBox(form, values=ATTACK_TYPES)
+            cset(cbo_gender, "Unspecified")
+            field("gender", ui_s("Gender"), cbo_gender)
+            cbo_gbv = ctk.CTkComboBox(form, values=[s_tr(g) for g in GBV_OPTIONS])
+            cset(cbo_gbv, "No")
+            field("gender_violence", ui_s("Gender-based violence involved?"), cbo_gbv)
+            cbo_vuln = ctk.CTkComboBox(form, values=[s_tr(v) for v in VULN_GROUPS])
+            cset(cbo_vuln, VULN_GROUPS[0])
+            field("vulnerable_group", ui_s("Vulnerable group"), cbo_vuln)
+            cbo_type = ctk.CTkComboBox(form, values=[s_tr(t) for t in ATTACK_TYPES])
             cbo_type.set("")
-            field("type", "Type of attack *", cbo_type)
-            cbo_perp = ctk.CTkComboBox(form, values=["(none)"] + PERPETRATORS)
-            cbo_perp.set("(none)")
-            field("perpetrator", "Alleged perpetrator", cbo_perp)
-            field("perpetratorDetail", "Perpetrator details", e("e.g. municipal police, Gulf Cartel, unknown"))
-            cbo_status = ctk.CTkComboBox(form, values=STATUSES)
-            cbo_status.set("Unconfirmed")
-            field("status", "Verification status", cbo_status)
-            cbo_cpj = ctk.CTkComboBox(form, values=["Pending", "Yes", "No"])
-            cbo_cpj.set("Pending")
-            field("cpj_documented", "CPJ documented (this incident)", cbo_cpj)
-            field("carta_id", "CARTA ID (this incident, optional)", e("e.g. CARTA-2024-001"))
-            field("source", "Source (news article URL)", e("https://..."))
-            nl = ctk.CTkLabel(form, text="Notes / description", text_color=T2("muted"), anchor="w",
+            field("type", ui_s("Type of attack *"), cbo_type)
+            cbo_perp = ctk.CTkComboBox(form, values=[s_tr("(none)")] + [s_tr(p) for p in PERPETRATORS])
+            cset(cbo_perp, "(none)")
+            field("perpetrator", ui_s("Alleged perpetrator"), cbo_perp)
+            field("perpetratorDetail", ui_s("Perpetrator details"), e("e.g. municipal police, Gulf Cartel, unknown"))
+            cbo_status = ctk.CTkComboBox(form, values=[s_tr(s) for s in STATUSES])
+            cset(cbo_status, "Unconfirmed")
+            field("status", ui_s("Verification status"), cbo_status)
+            cbo_cpj = ctk.CTkComboBox(form, values=[s_tr(v) for v in ["Pending", "Yes", "No"]])
+            cset(cbo_cpj, "Pending")
+            field("cpj_documented", ui_s("CPJ documented (this incident)"), cbo_cpj)
+            field("carta_id", ui_s("CARTA ID (this incident, optional)"), e("e.g. CARTA-2024-001"))
+            field("source", ui_s("Source (news article URL)"), e("https://..."))
+            nl = ctk.CTkLabel(form, text=ui_s("Notes / description"), text_color=T2("muted"), anchor="w",
                               wraplength=230, font=ctk.CTkFont(size=11, weight="bold"))
             nl._mpt_role = "muted"
             nl.pack(anchor="w", padx=6, pady=(8, 2))
@@ -2149,10 +2659,10 @@ def build_gui():
 
             btnrow = ctk.CTkFrame(form_outer, fg_color="transparent")
             btnrow.pack(fill="x", padx=10, pady=10)
-            self.save_btn = make_primary_btn(btnrow, "Save incident", PRIMARY_CRIMSON,
+            self.save_btn = make_primary_btn(btnrow, ui_s("Save incident"), PRIMARY_CRIMSON,
                                              PRIMARY_CRIMSON_HOVER, command=self.on_save)
             self.save_btn.pack(side="left")
-            self.cancel_btn = make_secondary_btn(btnrow, "Cancel edit", command=self.reset_form)
+            self.cancel_btn = make_secondary_btn(btnrow, ui_s("Cancel edit"), command=self.reset_form)
             self.cancel_btn.pack(side="left", padx=8)
             self.cancel_btn.pack_forget()
 
@@ -2163,22 +2673,22 @@ def build_gui():
 
             filt = ctk.CTkFrame(right, fg_color="transparent")
             filt.pack(fill="x", pady=(0, 8))
-            self.q = ctk.CTkEntry(filt, placeholder_text="Search name, outlet, place, notes...", width=220)
+            self.q = ctk.CTkEntry(filt, placeholder_text=ui_s("Search name, outlet, place, notes..."), width=220)
             self.q.pack(side="left", padx=(0, 8))
             self.q.bind("<KeyRelease>", lambda _e: self.refresh_table())
-            self.f_year = ctk.CTkComboBox(filt, values=["All years"], width=140, command=lambda _v: self.refresh_table())
-            self.f_year.set("All years")
+            self.f_year = ctk.CTkComboBox(filt, values=[s_tr("All years")], width=140, command=lambda _v: self.refresh_table())
+            cset(self.f_year, "All years")
             self.f_year.pack(side="left", padx=(0, 8))
-            self.f_state = ctk.CTkComboBox(filt, values=["All states"] + STATES, width=150, command=lambda _v: self.refresh_table())
-            self.f_state.set("All states")
+            self.f_state = ctk.CTkComboBox(filt, values=[s_tr("All states")] + [s_tr(s) for s in STATES], width=150, command=lambda _v: self.refresh_table())
+            cset(self.f_state, "All states")
             self.f_state.pack(side="left", padx=(0, 8))
-            self.f_type = ctk.CTkComboBox(filt, values=["All types"] + ATTACK_TYPES, width=200, command=lambda _v: self.refresh_table())
-            self.f_type.set("All types")
+            self.f_type = ctk.CTkComboBox(filt, values=[s_tr("All types")] + [s_tr(t) for t in ATTACK_TYPES], width=200, command=lambda _v: self.refresh_table())
+            cset(self.f_type, "All types")
             self.f_type.pack(side="left", padx=(0, 8))
-            self.f_group = ctk.CTkComboBox(filt, values=GROUP_FILTERS, width=200, command=lambda _v: self.refresh_table())
-            self.f_group.set(GROUP_FILTERS[0])
+            self.f_group = ctk.CTkComboBox(filt, values=[s_tr(g) for g in GROUP_FILTERS], width=200, command=lambda _v: self.refresh_table())
+            cset(self.f_group, GROUP_FILTERS[0])
             self.f_group.pack(side="left", padx=(0, 8))
-            clear_btn = make_secondary_btn(filt, "Clear", width=70, command=self.clear_filters)
+            clear_btn = make_secondary_btn(filt, ui_s("Clear"), width=70, command=self.clear_filters)
             clear_btn.pack(side="left")
             self.small += [self.q, self.f_year, self.f_state, self.f_type, self.f_group, clear_btn]
 
@@ -2188,29 +2698,29 @@ def build_gui():
                                      on_victim=self.open_case_file_by_name)
             self.table.pack(fill="both", expand=True)
 
-            self.empty_lbl = ctk.CTkLabel(right, text="No records yet - add one in the form or load samples.",
+            self.empty_lbl = ctk.CTkLabel(right, text=ui_s("No records yet - add one in the form or load samples."),
                                           text_color=T2("muted"))
             self.empty_lbl._mpt_role = "muted"
 
             btns = ctk.CTkFrame(right, fg_color="transparent")
             btns.pack(fill="x", pady=8)
-            self.edit_btn = make_secondary_btn(btns, "Edit selected", height=30, command=self.edit_selected)
+            self.edit_btn = make_secondary_btn(btns, ui_s("Edit selected"), height=30, command=self.edit_selected)
             self.edit_btn.pack(side="left", padx=(0, 6))
-            self.del_btn = make_secondary_btn(btns, "Delete selected", height=30, command=self.delete_selected)
+            self.del_btn = make_secondary_btn(btns, ui_s("Delete selected"), height=30, command=self.delete_selected)
             self.del_btn.pack(side="left", padx=(0, 6))
-            self.src_btn = make_secondary_btn(btns, "Open source link", height=30, command=self.open_source)
+            self.src_btn = make_secondary_btn(btns, ui_s("Open source link"), height=30, command=self.open_source)
             self.src_btn.pack(side="left", padx=(0, 6))
-            self.case_btn = make_secondary_btn(btns, "View Case File", height=30,
+            self.case_btn = make_secondary_btn(btns, ui_s("View Case File"), height=30,
                                                command=self.view_case_file_selected)
             self.case_btn.pack(side="left", padx=(0, 6))
             # burgundy reserved for the primary action only; utilities are clean white buttons
-            make_secondary_btn(btns, "Export JSON", height=30,
+            make_secondary_btn(btns, ui_s("Export JSON"), height=30,
                                command=self.export_json).pack(side="left", padx=(0, 6))
-            make_secondary_btn(btns, "Export CSV", height=30,
+            make_secondary_btn(btns, ui_s("Export CSV"), height=30,
                                command=self.export_csv).pack(side="left", padx=(0, 6))
-            make_secondary_btn(btns, "Import JSON...", height=30,
+            make_secondary_btn(btns, ui_s("Import JSON..."), height=30,
                                command=self.import_json).pack(side="left", padx=(0, 6))
-            self.sample_btn = make_secondary_btn(btns, "Load 3 sample records",
+            self.sample_btn = make_secondary_btn(btns, ui_s("Load 3 sample records"),
                                                  height=30, command=self.load_samples)
             self.sample_btn.pack(side="right")
 
@@ -2231,26 +2741,26 @@ def build_gui():
                      ("state", "State", ["All states"] + STATES)]
             for i, (key, label, values) in enumerate(specs):
                 w = 185 if key == "perp" else 165   # wide enough that "All perpetrators" never clips
-                lbl = ctk.CTkLabel(row1, text=label, anchor="w")
+                lbl = ctk.CTkLabel(row1, text=ui_s(label), anchor="w")
                 lbl._mpt_role = "muted"
                 lbl.grid(row=0, column=2 * i, padx=6, pady=4, sticky="w")
-                cbo = ctk.CTkComboBox(row1, values=values, width=w,
+                cbo = ctk.CTkComboBox(row1, values=[s_tr(v) for v in values], width=w,
                                       command=lambda _v: self.refresh_overview())
-                cbo.set(values[0])
+                cset(cbo, values[0])
                 cbo.grid(row=0, column=2 * i + 1, padx=6, pady=4, sticky="w")
                 self.ov_filters[key] = cbo
                 self.small += [lbl, cbo]
-            glbl = ctk.CTkLabel(row2, text="Group by", anchor="w")
+            glbl = ctk.CTkLabel(row2, text=ui_s("Group by"), anchor="w")
             glbl._mpt_role = "muted"
             glbl.grid(row=0, column=0, padx=6, pady=4, sticky="w")
-            self.ov_group = ctk.CTkComboBox(row2, values=[g[0] for g in self.GROUP_BY], width=170,
+            self.ov_group = ctk.CTkComboBox(row2, values=[s_tr(g[0]) for g in self.GROUP_BY], width=170,
                                              command=lambda _v: self.refresh_overview())
-            self.ov_group.set("Attack type")
+            cset(self.ov_group, "Attack type")
             self.ov_group.grid(row=0, column=1, padx=6, pady=4, sticky="w")
-            reset_btn = make_secondary_btn(row2, "Reset filters", command=self.reset_ov_filters)
+            reset_btn = make_secondary_btn(row2, ui_s("Reset filters"), command=self.reset_ov_filters)
             reset_btn.grid(row=0, column=2, padx=6, pady=4, sticky="w")
             self.small += [glbl, self.ov_group, reset_btn]
-            make_primary_btn(row2, "Save chart as PNG (300 DPI)", PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
+            make_primary_btn(row2, ui_s("Save chart as PNG (300 DPI)"), PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
                              command=self.save_chart_png).grid(row=0, column=3, padx=6, pady=4, sticky="e")
             row2.grid_columnconfigure(3, weight=1)
 
@@ -2282,20 +2792,21 @@ def build_gui():
                     sub.pack(side="top", fill="x", padx=4, pady=(2, 2))
                     ctk.CTkLabel(sub, text="Matrix:", anchor="w").pack(side="left", padx=(4, 2))
                     self.hm_mode = ctk.CTkComboBox(
-                        sub, values=["State × Attack Type", "Perpetrator × Attack Type"], width=220,
+                        sub, values=[s_tr("State × Attack Type"), s_tr("Perpetrator × Attack Type")], width=220,
                         command=lambda _v: self._draw_heatmap(self._ov_rows))
-                    self.hm_mode.set("State × Attack Type")
+                    cset(self.hm_mode, "State × Attack Type")
                     self.hm_mode.pack(side="left", padx=4)
                     self.small += [self.hm_mode]
                 elif name == "Gaps & Roles":
                     sub = ctk.CTkFrame(page, fg_color="transparent")
                     sub.pack(side="top", fill="x", padx=4, pady=(2, 2))
+                    _gaps_vals = ["Verification & CPJ/CARTA Gaps", "Vulnerability by Beat",
+                                  "Vulnerability by Role", "Gender & GBV breakdown",
+                                  "Vulnerable groups & target types"]
                     self.gaps_mode = ctk.CTkComboBox(
-                        sub, values=["Verification & CPJ/CARTA Gaps", "Vulnerability by Beat",
-                                     "Vulnerability by Role", "Gender & GBV breakdown",
-                                     "Vulnerable groups & target types"], width=260,
+                        sub, values=[s_tr(v) for v in _gaps_vals], width=260,
                         command=lambda _v: self._draw_gaps(self._ov_rows))
-                    self.gaps_mode.set("Verification & CPJ/CARTA Gaps")
+                    cset(self.gaps_mode, _gaps_vals[0])
                     self.gaps_mode.pack(side="left", padx=4)
                     self.small += [self.gaps_mode]
                 elif name == "Line graph":
@@ -2350,8 +2861,24 @@ def build_gui():
                 else:
                     b.configure(fg_color="transparent", hover_color=T2("border"), text_color="#94A3B8")
 
+        def relang_ui(self):
+            """Re-apply the active language to every static label, placeholder and
+            combo in place (idempotent, bidirectional), then re-render the table
+            cells and any open Case File windows."""
+            translate_tree(self)
+            self.table.set_sort_indicator(self.sort_key, self.sort_asc) if self.sort_key else None
+            self.refresh_table()
+            for win in list(self.case_windows.values()):
+                if win.winfo_exists():
+                    win.apply_lang()
+            aw = getattr(self, "_about_win", None)
+            if aw is not None and aw.winfo_exists():
+                translate_tree(aw)
+
         def set_lang(self, code):
-            """Switch EN|ES in place: persist async, restyle the toggle, redraw charts."""
+            """Switch EN|ES in place: persist async, restyle the toggle, translate
+            all UI labels/structured fields instantly, translate narrative text
+            (cache-first, background model for uncached entries), redraw charts."""
             if code == LANG_MODE[0]:
                 return
             LANG_MODE[0] = code
@@ -2367,6 +2894,7 @@ def build_gui():
                 idx = old_vals.index(cbo.get()) if cbo.get() in old_vals else 0
                 cbo.configure(values=[tr(k) for k in keys])
                 cbo.set(tr(keys[min(idx, len(keys) - 1)]))
+            self.relang_ui()
             if getattr(self, "_ov_ready", False):
                 self.refresh_overview()
 
@@ -2382,17 +2910,18 @@ def build_gui():
 
         def reset_ov_filters(self):
             for cbo in self.ov_filters.values():
-                cbo.set(cbo.cget("values")[0])
-            self.ov_group.set("Attack type")
+                cset(cbo, s_raw(cbo.cget("values")[0]) if cbo.cget("values") else "")
+            cset(self.ov_group, "Attack type")
             self.refresh_overview()
 
         def refresh_overview(self):
             rows = all_records(self.con)
             yrs = distinct_years(self.con)
-            cur = self.ov_filters["year"].get()
-            self.ov_filters["year"].configure(values=["All years"] + yrs)
-            self.ov_filters["year"].set(cur if cur in ["All years"] + yrs else "All years")
-            f = {k: cbo.get() for k, cbo in self.ov_filters.items()}
+            cur = craw(self.ov_filters["year"])
+            raw_vals = ["All years"] + yrs
+            self.ov_filters["year"].configure(values=[s_tr(v) for v in raw_vals])
+            cset(self.ov_filters["year"], cur if cur in raw_vals else "All years")
+            f = {k: craw(cbo) for k, cbo in self.ov_filters.items()}
 
             def keep(r):
                 if not f["year"].startswith("All") and (r["date"] or "")[:4] != f["year"]:
@@ -2421,7 +2950,7 @@ def build_gui():
                 self._draw_bubble(rows)
 
         def _group_counts(self, rows):
-            glabel = self.ov_group.get()
+            glabel = craw(self.ov_group)
             gkey = dict(self.GROUP_BY)[glabel]
             counts = {}
             for r in rows:
@@ -2583,8 +3112,8 @@ def build_gui():
             fig = self.figs["Timeline"]
             fig.clear()
             ax = fig.add_subplot(111)
-            year_f = self.ov_filters["year"].get()
-            glabel = self.ov_group.get()
+            year_f = craw(self.ov_filters["year"])
+            glabel = craw(self.ov_group)
             # timeline stacks by attack type / perpetrator / verification status
             gkey = {"State": "type", "Media outlet": "type", "Year": "type",
                     "Attack type": "type", "Perpetrator": "perpetrator",
@@ -2633,7 +3162,7 @@ def build_gui():
             fig = self.figs["Heatmap"]
             fig.clear()
             ax = fig.add_subplot(111)
-            mode = self.hm_mode.get()
+            mode = craw(self.hm_mode)
             row_key = "state" if mode.startswith("State") else "perpetrator"
             row_name = "State" if row_key == "state" else "Perpetrator"
             rvals = [r.get(row_key) or ("(none)" if row_key == "perpetrator" else "—") for r in rows]
@@ -2719,7 +3248,7 @@ def build_gui():
         def _draw_gaps(self, rows):
             fig = self.figs["Gaps & Roles"]
             fig.clear()
-            mode = self.gaps_mode.get()
+            mode = craw(self.gaps_mode)
             if mode == "Verification & CPJ/CARTA Gaps":
                 ax1 = fig.add_subplot(121)
                 ax2 = fig.add_subplot(122)
@@ -2860,7 +3389,7 @@ def build_gui():
                 ax.text(0.5, 0.5, tr("no_data"), ha="center", va="center", color=CH["tick"])
                 ax.axis("off")
             else:
-                year_f = self.ov_filters["year"].get()
+                year_f = craw(self.ov_filters["year"])
                 dates = sorted(r["date"] for r in rows if r["date"])
                 span_months = 0
                 if dates:
@@ -2998,12 +3527,12 @@ def build_gui():
         def _update_target_fields(self):
             """Conditional sidebar fields: News Outlet target hides person-only
             fields; the GBV dropdown appears only for Female / Non-binary journalists."""
-            is_outlet = self.f["target_type"].get() == "News Outlet"
-            gender = self.f["gender"].get()
+            is_outlet = craw(self.f["target_type"]) == "News Outlet"
+            gender = craw(self.f["gender"])
             show_person = not is_outlet
             show_gbv = show_person and gender in ("Female", "Non-binary")
             self.f_labels["victim"].configure(
-                text="News outlet name *" if is_outlet else "Journalist / media worker *")
+                text=ui_s("News outlet name *") if is_outlet else ui_s("Journalist / media worker *"))
             anchor = self.f_labels["type"]
             # outlet-targeted attacks: hide the redundant Media outlet input too
             for key in ("outlet", "role", "gender", "vulnerable_group"):
@@ -3020,9 +3549,12 @@ def build_gui():
                 self.f_labels["gender_violence"].pack_forget()
                 self.f["gender_violence"].pack_forget()
 
+        _COMBO_KEYS = {"state", "target_type", "gender", "gender_violence", "vulnerable_group",
+                       "type", "perpetrator", "status", "cpj_documented"}
+
         def read_form(self):
             g = lambda k: (self.f[k].get("1.0", "end").strip() if isinstance(self.f[k], ctk.CTkTextbox)
-                           else self.f[k].get().strip())
+                           else (craw(self.f[k]) if k in self._COMBO_KEYS else self.f[k].get().strip()))
             perp = g("perpetrator")
             target = g("target_type") or "Journalist"
             gender = g("gender") or "Unspecified"
@@ -3064,14 +3596,14 @@ def build_gui():
                 if isinstance(w, ctk.CTkTextbox):
                     w.delete("1.0", "end")
                 elif isinstance(w, ctk.CTkComboBox):
-                    w.set({"perpetrator": "(none)", "status": "Unconfirmed", "cpj_documented": "Pending",
-                           "target_type": "Journalist", "gender": "Unspecified",
-                           "gender_violence": "No", "vulnerable_group": VULN_GROUPS[0]}.get(k, ""))
+                    cset(w, {"perpetrator": "(none)", "status": "Unconfirmed", "cpj_documented": "Pending",
+                             "target_type": "Journalist", "gender": "Unspecified",
+                             "gender_violence": "No", "vulnerable_group": VULN_GROUPS[0]}.get(k, ""))
                 else:
                     w.delete(0, "end")
             self._update_target_fields()
-            self.form_title.configure(text="Add an incident")
-            self.save_btn.configure(text="Save incident")
+            self.form_title.configure(text=ui_s("Add an incident"))
+            self.save_btn.configure(text=ui_s("Save incident"))
             self.cancel_btn.pack_forget()
 
         def on_save(self):
@@ -3110,15 +3642,16 @@ def build_gui():
             for k, v in vals.items():
                 w = self.f[k]
                 if isinstance(w, ctk.CTkComboBox):
-                    w.set(v)
+                    cset(w, v)
                 else:
                     w.delete(0, "end")
                     w.insert(0, v)
             self.f["notes"].delete("1.0", "end")
+            # edit mode always loads the UNEDITED original narrative text
             self.f["notes"].insert("1.0", rec["notes"])
             self._update_target_fields()
-            self.form_title.configure(text="Edit incident")
-            self.save_btn.configure(text="Save changes")
+            self.form_title.configure(text=ui_s("Edit incident"))
+            self.save_btn.configure(text=ui_s("Save changes"))
             self.cancel_btn.pack(side="left", padx=8)
             self.tabs.set("Records")
 
@@ -3217,10 +3750,10 @@ def build_gui():
 
         def clear_filters(self):
             self.q.delete(0, "end")
-            self.f_year.set("All years")
-            self.f_state.set("All states")
-            self.f_type.set("All types")
-            self.f_group.set(GROUP_FILTERS[0])
+            cset(self.f_year, "All years")
+            cset(self.f_state, "All states")
+            cset(self.f_type, "All types")
+            cset(self.f_group, GROUP_FILTERS[0])
             self.refresh_table()
 
         # ----- export / import / samples -----
@@ -3278,21 +3811,22 @@ def build_gui():
             self.stat_nums["recent12"].configure(text=str(m["recent12"]))
             self.stat_nums["confirmed"].configure(text=str(m["confirmed"]))
             # year filter keeps its selection if still valid
-            cur = self.f_year.get()
+            cur = craw(self.f_year)
             yrs = distinct_years(self.con)
-            self.f_year.configure(values=["All years"] + yrs)
-            self.f_year.set(cur if cur in (["All years"] + yrs) else "All years")
+            raw_vals = ["All years"] + yrs
+            self.f_year.configure(values=[s_tr(v) for v in raw_vals])
+            cset(self.f_year, cur if cur in raw_vals else "All years")
             self.refresh_overview()
 
         def refresh_table(self):
             self.table.clear()
             search = self.q.get().strip()
-            year = "" if self.f_year.get() == "All years" else self.f_year.get()
-            state = "" if self.f_state.get() == "All states" else self.f_state.get()
-            type_ = "" if self.f_type.get() == "All types" else self.f_type.get()
+            year = "" if craw(self.f_year) == "All years" else craw(self.f_year)
+            state = "" if craw(self.f_state) == "All states" else craw(self.f_state)
+            type_ = "" if craw(self.f_type) == "All types" else craw(self.f_type)
             rows = list_records(self.con, search=search, year=year, state=state, type_=type_)
             # Group / Target filter (applied on top of the SQL filters)
-            group = self.f_group.get()
+            group = craw(self.f_group)
             if group == "News Outlets only":
                 rows = [r for r in rows if (r.get("target_type") or "Journalist") == "News Outlet"]
             elif group == "Female journalists":
