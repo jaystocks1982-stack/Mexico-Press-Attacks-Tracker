@@ -1039,7 +1039,7 @@ UI_ES = {
     "Add Article": "Agregar artículo", "No articles linked yet.": "Aún no hay artículos vinculados.",
     "Edit": "Editar", "Delete": "Eliminar", "Fetching...": "Obteniendo...",
     "Save Profile": "Guardar perfil", "Save Case File as PDF...": "Guardar expediente como PDF...",
-    "Print Case File": "Imprimir expediente", "Close": "Cerrar",
+    "Close": "Cerrar",
     "Article headline:": "Titular del artículo:", "Outlet / site name:": "Medio / nombre del sitio:",
     "Perpetrator:": "Perpetrador:", "CPJ:": "CPJ:", "CARTA:": "CARTA:", "Target:": "Objetivo:",
     "Gender:": "Género:", "GBV:": "VdG:", "Group:": "Grupo:",
@@ -1995,7 +1995,6 @@ def build_gui():
                              height=30, command=self.save_profile).pack(side="left", padx=(12, 6), pady=10)
             make_primary_btn(bar, ui_s("Save Case File as PDF..."), PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
                              height=30, command=self.save_pdf).pack(side="left", padx=6, pady=10)
-            make_secondary_btn(bar, ui_s("Print Case File"), height=30, command=self.print_pdf).pack(side="left", padx=6, pady=10)
             make_secondary_btn(bar, ui_s("Close"), height=30, command=self.destroy).pack(side="right", padx=12, pady=10)
 
             # ---- scrollable body ----
@@ -2197,6 +2196,11 @@ def build_gui():
                             label.configure(text=(out + " " + narr_badge()) if was else raw)
                     except Exception:
                         pass
+                    # re-wrap now that (possibly longer) translated text is applied
+                    try:
+                        self._on_tl_resize()
+                    except Exception:
+                        pass
                 try:
                     self.after(0, done)
                 except Exception:
@@ -2249,11 +2253,13 @@ def build_gui():
             fix(self.tl_inner)
 
         def _tl_wrap(self):
-            """Current wrap width for timeline labels (never clips at the right edge)."""
+            """Current wrap width for timeline labels. Divided by 0.85 because
+            ctk.set_widget_scaling(0.85) makes CustomTkinter over-scale
+            wraplength past the card's right edge otherwise."""
             try:
-                return max(300, self.tl_inner.winfo_width() - 40)
+                return max(320, int((self.tl_inner.winfo_width() - 60) / 0.85))
             except Exception:
-                return 700
+                return 720
 
         def render_timeline(self):
             for w in self.tl_inner.winfo_children():
@@ -2417,27 +2423,6 @@ def build_gui():
                 return
             build_case_pdf(path, *self._dossier_data())
             messagebox.showinfo("PDF saved", "Case file saved to:\n" + path)
-
-        def print_pdf(self):
-            # unique temp file per print job - concurrent/multi-user prints never collide
-            fh = tempfile.NamedTemporaryFile(prefix="mpt-print-", suffix=".pdf", delete=False)
-            tmp = fh.name
-            fh.close()
-            build_case_pdf(tmp, *self._dossier_data())
-            # "print" shell verb fails when a browser is the default PDF viewer;
-            # fall back to just opening the PDF (viewer/browser shows its Print dialog)
-            try:
-                os.startfile(tmp, "print")
-            except OSError:
-                try:
-                    os.startfile(tmp)
-                except OSError:
-                    try:
-                        from pathlib import Path
-                        webbrowser.open(Path(tmp).as_uri())
-                    except Exception as exc:
-                        messagebox.showerror("Print failed",
-                                             "Could not open the PDF for printing:\n" + str(exc))
 
         def apply_theme(self):
             """Live in-place re-theme of an open dossier window."""
