@@ -1101,6 +1101,20 @@ def _load_argos():
         return _ARGOS["ok"]
     _ARGOS["loaded"] = True
     try:
+        # stanza is only used for packages that ship stanza SBD models; our
+        # packages use the bundled MiniSBD onnx models, so stub stanza out
+        # (avoids bundling torch).
+        try:
+            import stanza  # noqa: F401
+        except Exception:
+            import types
+            _stub = types.ModuleType("stanza")
+
+            class _Pipeline:
+                def __init__(self, *a, **kw):
+                    raise RuntimeError("stanza stubbed; MiniSBD sentencizer is used instead")
+            _stub.Pipeline = _Pipeline
+            sys.modules["stanza"] = _stub
         import argostranslate.translate as at
         try:
             # point MiniSBD's model cache at the bundled argos_data folder
