@@ -1044,6 +1044,12 @@ UI_ES = {
     "Perpetrator:": "Perpetrador:", "CPJ:": "CPJ:", "CARTA:": "CARTA:", "Target:": "Objetivo:",
     "Gender:": "Género:", "GBV:": "VdG:", "Group:": "Grupo:",
     "No outlet / role set": "Sin medio / rol asignado", "Page": "Página",
+    # police-file dossier layout
+    "CASE FILE": "EXPEDIENTE", "KILLING ALERT": "ALERTA DE ASESINATO",
+    "DISAPPEARANCE ALERT": "ALERTA DE DESAPARICIÓN",
+    "SUBJECT DOSSIER & IDENTIFICATION": "EXPEDIENTE DEL SUJETO E IDENTIFICACIÓN",
+    "CHRONOLOGICAL INCIDENT LOG": "REGISTRO CRONOLÓGICO DE INCIDENTES",
+    "EVIDENCE / LINKED ARTICLES": "EVIDENCIAS / ARTÍCULOS VINCULADOS",
     # PDF dossier template strings
     "Journalist Case File": "Expediente del periodista", "Incident history (chronological)": "Historial de incidentes (cronológico)",
     "No incidents recorded.": "Sin incidentes registrados.", "Linked articles": "Artículos vinculados",
@@ -1959,6 +1965,7 @@ def build_gui():
             self.jid = jid
             self.j = get_journalist(self.con, jid)
             self._narr_queued = set()   # in-flight async narrative translations
+            self._tl_tbs = []           # narrative CTkTextboxes in the timeline
             self.configure(fg_color=PAGE_BG)
             apply_icon(self)
             # outlet-targeted rows open an outlet-tailored dossier
@@ -1966,17 +1973,21 @@ def build_gui():
             self.is_outlet = bool(incs0) and all(
                 (r.get("target_type") or "Journalist") == "News Outlet" for r in incs0)
             self.title((ui_s("Outlet Case File — ") if self.is_outlet else ui_s("Case File — ")) + (self.j["name"] or ""))
-            self.geometry("960x820")
-            self.minsize(800, 600)
+            self.geometry("1180x860")
+            self.minsize(1000, 640)
             # no .resizable()/.transient() here - see open_case_file_by_name note
 
-            # ---- top header banner ----
-            banner = ctk.CTkFrame(self, fg_color="#111827", corner_radius=0, height=64)
+            # ---- top header banner (police-file style) ----
+            banner = ctk.CTkFrame(self, fg_color="#111827", corner_radius=0, height=76)
             banner.pack(side="top", fill="x")
             banner.pack_propagate(False)
             head_txt = ctk.CTkFrame(banner, fg_color="transparent")
             head_txt.pack(side="left", padx=16)
-            self.banner_name = ctk.CTkLabel(head_txt, text=self.j["name"] or "Journalist",
+            self.case_tag = ctk.CTkLabel(head_txt, text=ui_s("CASE FILE") + " · " + (self.jid or "").upper(),
+                                         text_color="#F59E0B", anchor="w",
+                                         font=ctk.CTkFont(family="Consolas", size=10, weight="bold"))
+            self.case_tag.pack(anchor="w")
+            self.banner_name = ctk.CTkLabel(head_txt, text=self.j["name"] or ui_s("Journalist"),
                                             text_color="#FFFFFF", anchor="w",
                                             font=ctk.CTkFont(size=16, weight="bold"))
             self.banner_name.pack(anchor="w")
@@ -1997,13 +2008,25 @@ def build_gui():
                              height=30, command=self.save_pdf).pack(side="left", padx=6, pady=10)
             make_secondary_btn(bar, ui_s("Close"), height=30, command=self.destroy).pack(side="right", padx=12, pady=10)
 
-            # ---- scrollable body ----
-            scroll = ctk.CTkScrollableFrame(self, fg_color=T2("page"))
-            scroll._mpt_role = "pagebg"
-            scroll.pack(side="top", fill="both", expand=True, padx=12, pady=12)
-            self._build_upper(scroll)
-            self._build_timeline_card(scroll)
-            self._build_articles_card(scroll)
+            # ---- two-column body (left dossier 370px | right log, both scrollable) ----
+            body = ctk.CTkFrame(self, fg_color=T2("page"))
+            body._mpt_role = "pagebg"
+            body.pack(side="top", fill="both", expand=True, padx=12, pady=12)
+            body.grid_columnconfigure(0, weight=0, minsize=370)
+            body.grid_columnconfigure(1, weight=1)
+            body.grid_rowconfigure(0, weight=1)
+            left_col = ctk.CTkFrame(body, width=370, fg_color="transparent")
+            left_col.grid(row=0, column=0, sticky="ns", padx=(0, 10))
+            left_col.grid_propagate(False)
+            left_scroll = ctk.CTkScrollableFrame(left_col, fg_color="transparent")
+            left_scroll.pack(fill="both", expand=True)
+            right_scroll = ctk.CTkScrollableFrame(body, fg_color="transparent")
+            right_scroll.grid(row=0, column=1, sticky="nsew")
+            # resizing/maximizing the dossier window re-wraps the timeline
+            self.bind("<Configure>", self._on_tl_resize)
+            self._build_upper(left_scroll)
+            self._build_timeline_card(right_scroll)
+            self._build_articles_card(right_scroll)
             self.load_photo()
 
         def _card(self, parent):
@@ -2028,14 +2051,24 @@ def build_gui():
                 w.destroy()
             self._pill(self.pills_wrap, ui_s("CPJ:") + " " + s_tr(self.j.get("cpj_documented") or "No")).pack(side="left", padx=4)
             self._pill(self.pills_wrap, ui_s("CARTA:") + " " + s_tr(self.j.get("carta_entry") or "No")).pack(side="left", padx=4)
+            # red alert stamp if any incident in the timeline is a killing/disappearance
+            incs = incidents_for_journalist(self.con, self.j["name"])
+            alerts = []
+            if any(r["type"] == "Killing" for r in incs):
+                alerts.append(ui_s("KILLING ALERT"))
+            if any(r["type"] == "Disappearance" for r in incs):
+                alerts.append(ui_s("DISAPPEARANCE ALERT"))
+            for a in alerts:
+                p = ctk.CTkFrame(self.pills_wrap, fg_color="#991B1B", corner_radius=999, height=24)
+                ctk.CTkLabel(p, text="⚠ " + a, text_color="#FFFFFF",
+                             font=ctk.CTkFont(size=10, weight="bold")).pack(padx=10, pady=2)
+                p.pack(side="left", padx=4)
 
-        # ----- upper: portrait card + profile card -----
+        # ----- left column: subject dossier & identification -----
         def _build_upper(self, parent):
-            upper = ctk.CTkFrame(parent, fg_color="transparent")
-            upper.pack(fill="x", pady=(0, 10))
-            left = self._card(upper)
-            left.pack(side="left", fill="y", padx=(0, 8))
-            ctk.CTkLabel(left, text=ui_s("Portrait & Documentation"),
+            left = self._card(parent)
+            left.pack(fill="x", pady=(0, 10))
+            ctk.CTkLabel(left, text=ui_s("SUBJECT DOSSIER & IDENTIFICATION"),
                          font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
             self.portrait_box = ctk.CTkFrame(left, width=160, height=190, fg_color=T2("portrait_bg"), corner_radius=8)
             self.portrait_box._mpt_role = "portrait"
@@ -2047,53 +2080,47 @@ def build_gui():
             make_secondary_btn(left, ui_s("Upload / Change Photo..."), height=28,
                                command=self.upload_photo).pack(padx=12, pady=6)
             self.pf = {}
+            # compact documentation box
             for label, key, kind, values in [
                     (ui_s("Documented by CPJ"), "cpj_documented", "combo", ["No", "Yes", "In Progress"]),
                     (ui_s("CARTA entry"), "carta_entry", "combo", ["No", "Yes"]),
                     (ui_s("CARTA ID"), "carta_id", "entry", "")]:
                 ctk.CTkLabel(left, text=label, anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
                 if kind == "combo":
-                    w = ctk.CTkComboBox(left, values=[s_tr(v) for v in values], width=180)
+                    w = ctk.CTkComboBox(left, values=[s_tr(v) for v in values], width=200)
                     cset(w, self.j.get(key) or values[0])
                 else:
-                    w = ctk.CTkEntry(left, width=180)
+                    w = ctk.CTkEntry(left, width=200)
                     w.insert(0, self.j.get(key) or "")
                 w.pack(anchor="w", padx=12, pady=(0, 4))
                 self.pf[key] = w
-
-            right = self._card(upper)
-            right.pack(side="left", fill="both", expand=True)
-            ctk.CTkLabel(right, text=ui_s("Journalist Profile"),
+            # clean single-column stack of all profile inputs
+            ctk.CTkLabel(left, text=ui_s("Journalist Profile"),
                          font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
-            grid = ctk.CTkFrame(right, fg_color="transparent")
-            grid.pack(fill="x", padx=12)
             specs = [(ui_s("Name"), "name", "entry", ""), (ui_s("Age / Birth Year"), "age", "entry", ""),
                      (ui_s("City"), "city", "entry", ""), (ui_s("State"), "state", "combo", STATES),
                      (ui_s("Outlet"), "outlet", "entry", ""), (ui_s("Role"), "role_title", "combo", ROLES),
                      (ui_s("Gender"), "gender", "combo", GENDERS),
                      (ui_s("Vulnerable group"), "vulnerable_group", "combo", VULN_GROUPS),
                      (ui_s("Beat"), "beat", "combo", BEATS)]
-            for i, (label, key, kind, values) in enumerate(specs):
-                r, c = divmod(i, 2)
-                ctk.CTkLabel(grid, text=label, anchor="w").grid(row=r, column=2 * c, sticky="w", padx=(0, 4), pady=3)
+            for label, key, kind, values in specs:
+                ctk.CTkLabel(left, text=label, anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
                 if kind == "combo":
-                    w = ctk.CTkComboBox(grid, values=[s_tr(v) for v in values], width=200)
+                    w = ctk.CTkComboBox(left, values=[s_tr(v) for v in values], width=200)
                     cset(w, self.j.get(key) or (values[0] if values else ""))
                 else:
-                    w = ctk.CTkEntry(grid, width=200)
+                    w = ctk.CTkEntry(left, width=200)
                     w.insert(0, self.j.get(key) or "")
-                w.grid(row=r, column=2 * c + 1, sticky="w", padx=(0, 10), pady=3)
+                w.pack(anchor="w", padx=12, pady=(0, 4))
                 self.pf[key] = w
-            grid.grid_columnconfigure(1, weight=1)   # stretch smoothly when maximized
-            grid.grid_columnconfigure(3, weight=1)
-            ctk.CTkLabel(right, text=ui_s("Short Bio"), anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
-            self.pf["bio"] = ctk.CTkTextbox(right, height=80)
+            ctk.CTkLabel(left, text=ui_s("Short Bio"), anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
+            self.pf["bio"] = ctk.CTkTextbox(left, height=80, wrap="word")
             self.pf["bio"].pack(fill="x", padx=12, pady=(0, 4))
             # the bio textbox ALWAYS holds the original text (edit field);
             # a translated read-only preview with a badge is shown beneath it
             self.pf["bio"].insert("1.0", self.j.get("bio") or "")
-            self.bio_preview = ctk.CTkLabel(right, text="", anchor="w", justify="left",
-                                            wraplength=560, text_color=T2("ink_soft"),
+            self.bio_preview = ctk.CTkLabel(left, text="", anchor="w", justify="left",
+                                            wraplength=320, text_color=T2("ink_soft"),
                                             font=ctk.CTkFont(size=10, slant="italic"))
             self.bio_preview._mpt_role = "soft"
             self.bio_preview.pack(anchor="w", padx=12, pady=(0, 10))
@@ -2141,6 +2168,36 @@ def build_gui():
             messagebox.showinfo("Profile saved", "Journalist profile saved.")
 
         # ----- offline narrative translation (cache-first, async for misses) -----
+        def _set_narr_text(self, w, text):
+            """Set narrative text on a label OR a read-only wrapping textbox
+            (textbox height auto-fits its wrapped line count)."""
+            if isinstance(w, ctk.CTkTextbox):
+                self._set_tb_text(w, text)
+            else:
+                try:
+                    w.configure(text=text)
+                except Exception:
+                    pass
+
+        def _set_tb_text(self, tb, text):
+            """Fill a read-only CTkTextbox and resize its height to fit the
+            wrapped line count - zero horizontal clipping at any width/DPI."""
+            from tkinter import font as tkfont
+            try:
+                tb.configure(state="normal")
+                tb.delete("1.0", "end")
+                tb.insert("1.0", text or "")
+                tb.configure(state="disabled")
+                tb.update_idletasks()
+                wpx = max(60, tb.winfo_width() - 20)
+                f = tkfont.Font(family="Segoe UI", size=10)
+                lines = 0
+                for para in (text or "").split("\n"):
+                    lines += max(1, -(-f.measure(para) // wpx))   # ceil wrap estimate
+                tb.configure(height=max(1, lines) * f.metrics("linespace") + 10)
+            except Exception:
+                pass
+
         def _narr_set(self, label, raw, table=None, rowid=None, base=None):
             """Show `raw` in the active language: original immediately if same
             language, cached translation instantly, otherwise original now and
@@ -2148,28 +2205,16 @@ def build_gui():
             subtle Translated/Traducido badge). The DB original is never touched."""
             target = LANG_MODE[0]
             if not (raw or "").strip():
-                try:
-                    label.configure(text="")
-                except Exception:
-                    pass
+                self._set_narr_text(label, "")
                 return
             if detect_lang(raw) == target:
-                try:
-                    label.configure(text=raw)
-                except Exception:
-                    pass
+                self._set_narr_text(label, raw)
                 return
             cached = cache_get(self.con, raw, target)
             if cached is not None:
-                try:
-                    label.configure(text=cached + " " + narr_badge())
-                except Exception:
-                    pass
+                self._set_narr_text(label, cached + " " + narr_badge())
                 return
-            try:
-                label.configure(text=raw)   # original right away
-            except Exception:
-                pass
+            self._set_narr_text(label, raw)   # original right away
             key = _text_hash(raw) + "|" + target
             if key in self._narr_queued:
                 return
@@ -2193,7 +2238,7 @@ def build_gui():
                     self._narr_queued.discard(key)
                     try:
                         if label.winfo_exists():
-                            label.configure(text=(out + " " + narr_badge()) if was else raw)
+                            self._set_narr_text(label, (out + " " + narr_badge()) if was else raw)
                     except Exception:
                         pass
                     # re-wrap now that (possibly longer) translated text is applied
@@ -2220,6 +2265,10 @@ def build_gui():
             """Live EN|ES switch for an open dossier: static labels + combos in
             place, structured values re-rendered, narrative fields translated."""
             translate_tree(self)
+            try:
+                self.case_tag.configure(text=ui_s("CASE FILE") + " · " + (self.jid or "").upper())
+            except Exception:
+                pass
             self._refresh_banner()
             self.render_timeline()
             self.render_articles()
@@ -2227,31 +2276,32 @@ def build_gui():
             self.title((ui_s("Outlet Case File — ") if self.is_outlet else ui_s("Case File — "))
                        + (self.j["name"] or ""))
 
-        # ----- incident timeline card -----
+        # ----- right column: chronological incident log -----
         def _build_timeline_card(self, parent):
             card = self._card(parent)
             card.pack(fill="x", pady=(0, 10))
-            ctk.CTkLabel(card, text=ui_s("Incident Timeline (chronological)"),
+            ctk.CTkLabel(card, text=ui_s("CHRONOLOGICAL INCIDENT LOG"),
                          font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
             self.tl_inner = ctk.CTkFrame(card, fg_color="transparent")
             self.tl_inner.pack(fill="x", padx=12, pady=(0, 10))
             self.tl_inner.bind("<Configure>", self._on_tl_resize)
-            # resizing/maximizing the dossier window itself also re-wraps the timeline
-            self.bind("<Configure>", self._on_tl_resize)
             self.render_timeline()
 
         def _tl_wrap_width(self):
             """Wrap width for timeline labels, computed from the CaseFileWindow's
-            own visible width (NOT tl_inner, which CTkScrollableFrame inflates to
-            fit initial child widths). The /0.85 compensates ctk.set_widget_scaling
-            (0.85) so wraplength never overshoots the card's right edge."""
+            own visible width minus the fixed 370px left dossier column (NOT
+            tl_inner, which the scrollable frame inflates). The /0.85 compensates
+            ctk.set_widget_scaling(0.85) so wraplength never overshoots the card."""
             try:
-                return max(360, int((max(self.winfo_width(), 920) - 130) / 0.85))
+                return max(360, int((max(self.winfo_width(), 1100) - 500) / 0.85))
             except Exception:
-                return 860
+                return 640
 
         def _on_tl_resize(self, e=None):
             # re-wrap timeline text whenever the dossier window resizes/maximizes
+            tl = getattr(self, "tl_inner", None)
+            if tl is None:
+                return
             w = self._tl_wrap_width()
 
             def fix(parent):
@@ -2262,11 +2312,19 @@ def build_gui():
                         except Exception:
                             pass
                     fix(c)
-            fix(self.tl_inner)
+            fix(tl)
+            # narrative textboxes re-fit their height to the wrapped text
+            for tb in getattr(self, "_tl_tbs", []):
+                try:
+                    if tb.winfo_exists():
+                        self._set_tb_text(tb, tb.get("1.0", "end").rstrip("\n"))
+                except Exception:
+                    pass
 
         def render_timeline(self):
             for w in self.tl_inner.winfo_children():
                 w.destroy()
+            self._tl_tbs = []
             wrap = self._tl_wrap_width()
             incs = incidents_for_journalist(self.con, self.j["name"])
             if not incs:
@@ -2301,15 +2359,21 @@ def build_gui():
                         + (f"  ·  {ui_s('Group:')} {s_tr(r.get('vulnerable_group'))}" if (r.get('vulnerable_group') or 'None / Unspecified') != 'None / Unspecified' else ""))
                 ctk.CTkLabel(body, text=meta, anchor="w", wraplength=wrap).pack(anchor="w", pady=(2, 0))
                 if r["perpetratorDetail"]:
-                    pd = ctk.CTkLabel(body, text="", anchor="w", wraplength=wrap, justify="left",
-                                      text_color=T2("ink_soft"), font=ctk.CTkFont(size=10, slant="italic"))
-                    pd._mpt_role = "soft"
-                    pd.pack(anchor="w", pady=(2, 0))
+                    # borderless read-only wrapping textbox - auto-height, zero clipping
+                    pd = ctk.CTkTextbox(body, wrap="word", activate_scrollbars=False,
+                                        fg_color="transparent", border_width=0, height=20,
+                                        font=ctk.CTkFont(size=10, slant="italic"),
+                                        text_color=T2("ink_soft"))
+                    pd.pack(fill="x", pady=(2, 0))
+                    pd.configure(state="disabled")
+                    self._tl_tbs.append(pd)
                     self._narr_set(pd, r["perpetratorDetail"], "incidents", r["id"], "perp_details")
                 if r["notes"]:
-                    nl = ctk.CTkLabel(body, text="", anchor="w", wraplength=wrap,
-                                      justify="left")
-                    nl.pack(anchor="w", pady=(2, 0))
+                    nl = ctk.CTkTextbox(body, wrap="word", activate_scrollbars=False,
+                                        fg_color="transparent", border_width=0, height=20)
+                    nl.pack(fill="x", pady=(2, 0))
+                    nl.configure(state="disabled")
+                    self._tl_tbs.append(nl)
                     self._narr_set(nl, r["notes"], "incidents", r["id"], "notes")
                 if r["source"]:
                     l = tk.Label(body, text=r["source"], fg=BURGUNDY, cursor="hand2", anchor="w",
@@ -2317,14 +2381,14 @@ def build_gui():
                                  font=("Segoe UI", 9, "underline"))
                     l.pack(anchor="w", pady=(2, 0))
                     l.bind("<Button-1>", lambda e, u=r["source"]: _open_web(u))
-            # re-apply correct wraplength once the window has its real width
+            # re-apply correct wraplength / textbox heights once the window has its real width
             self.after(50, self._on_tl_resize)
 
-        # ----- articles card -----
+        # ----- right column: evidence / linked articles -----
         def _build_articles_card(self, parent):
             card = self._card(parent)
             card.pack(fill="x", pady=(0, 10))
-            ctk.CTkLabel(card, text=ui_s("Relevant Articles"),
+            ctk.CTkLabel(card, text=ui_s("EVIDENCE / LINKED ARTICLES"),
                          font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
             row = ctk.CTkFrame(card, fg_color="transparent")
             row.pack(fill="x", padx=12, pady=(0, 6))
@@ -2434,6 +2498,13 @@ def build_gui():
             self._refresh_banner()      # status pills use THEME["doc_pills"]
             self.render_timeline()      # sub-cards + badges use THEME live
             self.render_articles()
+            # narrative textboxes stay borderless/transparent in both themes
+            for tb in getattr(self, "_tl_tbs", []):
+                try:
+                    if tb.winfo_exists():
+                        tb.configure(fg_color="transparent", border_width=0)
+                except Exception:
+                    pass
 
     class AboutWindow(ctk.CTkToplevel):
         """Theme-aware About / Credits modal. Plain CTkToplevel on purpose:
