@@ -174,16 +174,31 @@ SAMPLES = [
 
 
 # ---------------- Database layer ----------------
+def user_data_dir():
+    """Mutable user data directory. When frozen (packaged .exe) this is
+    %LOCALAPPDATA%\\MexicoPressTracker - created BEFORE sqlite3.connect() runs -
+    because standard users cannot write next to the exe under Program Files.
+    When running from source, keep the local project folder so existing data
+    files stay where they are. Read-only bundled assets (argos_models,
+    argos_data, icons, geojson) still resolve from the executable directory."""
+    if getattr(sys, "frozen", False):
+        base = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+                            "MexicoPressTracker")
+        os.makedirs(base, exist_ok=True)
+        return base
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def get_db_path():
     env = os.environ.get("MPT_DB_PATH")
     if env:
         return env
     if getattr(sys, "frozen", False):
-        # Flat onedir layout: the .exe sits directly in C:\Tools\MexicoPressTracker\
-        # next to _internal/, so data files live right beside the executable.
-        base = os.path.dirname(sys.executable)
-    else:
-        base = os.path.dirname(os.path.abspath(__file__))
+        # Flat onedir layout: the .exe sits in the install folder, but mutable
+        # data (incidents.db, photos/, ui_settings.json, flag caches) lives in
+        # the per-user writable directory created above.
+        return os.path.join(user_data_dir(), "incidents.db")
+    base = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, "incidents.db")
 
 
@@ -1318,6 +1333,7 @@ def run_selftest():
 
     con = connect()
     check("db file created at " + get_db_path(), os.path.exists(get_db_path()))
+    check("user_data_dir exists and is a dir", os.path.isdir(user_data_dir()))
     for s in SAMPLES:
         upsert(con, make_sample(s))
     migrate(con)  # backfill journalists from the incidents just inserted
