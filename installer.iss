@@ -25,9 +25,11 @@ PrivilegesRequiredOverridesAllowed=dialog
 Source: "C:\Tools\MexicoPressTracker\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "incidents.db*,photos\*,backups\*,ui_settings.json,flag_header_cache_*.png,src\*,installer_output\*,*.log,*.txt,*.db-wal,*.db-shm"
 
 [Icons]
-Name: "{group}\Mexico Press Attacks Tracker"; Filename: "{app}\MexicoPressTracker.exe"; IconFilename: "{app}\MexicoPressTracker.exe"
-Name: "{group}\Uninstall Mexico Press Attacks Tracker"; Filename: "{uninstallexe}"
-Name: "{commondesktop}\Mexico Press Attacks Tracker"; Filename: "{app}\MexicoPressTracker.exe"; IconFilename: "{app}\MexicoPressTracker.exe"; Tasks: desktopicon
+; user-scoped constants: under PrivilegesRequired=lowest the common (all-users)
+; Desktop/Start Menu are not writable, which caused IPersistFile::Save 0x80070005.
+Name: "{autoprograms}\Mexico Press Attacks Tracker\Mexico Press Attacks Tracker"; Filename: "{app}\MexicoPressTracker.exe"; IconFilename: "{app}\MexicoPressTracker.exe"
+Name: "{autoprograms}\Mexico Press Attacks Tracker\Uninstall Mexico Press Attacks Tracker"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\Mexico Press Attacks Tracker"; Filename: "{app}\MexicoPressTracker.exe"; IconFilename: "{app}\MexicoPressTracker.exe"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
