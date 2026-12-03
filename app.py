@@ -2101,12 +2101,12 @@ def build_gui():
             top = ctk.CTkFrame(self.summary_inner, fg_color="transparent")
             top.pack(fill="x")
             ctk.CTkLabel(top, text=ui_s("SUBJECT SUMMARY"),
-                         font=ctk.CTkFont(size=13, weight="bold"),
+                         font=ctk.CTkFont(size=14, weight="bold"),
                          text_color=("#881337", "#FBCFE8")).pack(anchor="w", pady=(0, 6))
             row = ctk.CTkFrame(top, fg_color="transparent")
             row.pack(fill="x")
-            self._sum_img = self._photo_ctkimg(72, 86)
-            ctk.CTkLabel(row, image=self._sum_img, text="").pack(side="left", padx=(0, 10))
+            self._sum_img = self._photo_ctkimg(160, 190)   # hero portrait
+            ctk.CTkLabel(row, image=self._sum_img, text="").pack(side="left", padx=(0, 12))
             grid = ctk.CTkFrame(row, fg_color="transparent")
             grid.pack(side="left", fill="both", expand=True)
             grid.grid_columnconfigure(1, weight=1)
@@ -2126,16 +2126,18 @@ def build_gui():
             for i, (lab, val) in enumerate(meta):
                 r, c = divmod(i, 2)
                 ctk.CTkLabel(grid, text=lab + ":", anchor="w",
-                             font=ctk.CTkFont(size=10, weight="bold"),
-                             text_color=("#881337", "#F9A8D4")).grid(row=r, column=2 * c, sticky="w", padx=(0, 4), pady=2)
+                             font=ctk.CTkFont(size=13, weight="bold"),
+                             text_color=("#881337", "#F9A8D4")).grid(row=r, column=2 * c, sticky="w", padx=(0, 4), pady=4)
                 ctk.CTkLabel(grid, text=str(val), anchor="w",
-                             font=ctk.CTkFont(size=10)).grid(row=r, column=2 * c + 1, sticky="w", padx=(0, 10), pady=2)
+                             font=ctk.CTkFont(size=13)).grid(row=r, column=2 * c + 1, sticky="w", padx=(0, 10), pady=4)
             # full-width, non-editable, word-wrapped, auto-translated Short Bio
             ctk.CTkLabel(self.summary_inner, text=ui_s("Short Bio"), anchor="w",
-                         font=ctk.CTkFont(size=11, weight="bold"),
+                         font=ctk.CTkFont(size=13, weight="bold"),
                          text_color=("#881337", "#FBCFE8")).pack(anchor="w", pady=(8, 2))
             bio = ctk.CTkTextbox(self.summary_inner, wrap="word", activate_scrollbars=False,
-                                 fg_color="transparent", border_width=0, height=20)
+                                 fg_color="transparent", border_width=0, height=20,
+                                 font=ctk.CTkFont(size=13))
+            bio._mpt_font_size = 13
             bio.pack(fill="x", pady=(0, 4))
             bio.configure(state="disabled")
             self._sum_tbs.append(bio)
@@ -2147,7 +2149,7 @@ def build_gui():
             left.pack(fill="x", pady=(0, 10))
             ctk.CTkLabel(left, text=ui_s("EDIT SUBJECT PROFILE"), wraplength=290, anchor="w",
                          font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
-            self.portrait_box = ctk.CTkFrame(left, width=160, height=190, fg_color=T2("portrait_bg"), corner_radius=8)
+            self.portrait_box = ctk.CTkFrame(left, width=96, height=114, fg_color=T2("portrait_bg"), corner_radius=8)
             self.portrait_box._mpt_role = "portrait"
             self.portrait_box.pack(padx=12, pady=4)
             self.portrait_box.pack_propagate(False)
@@ -2197,14 +2199,14 @@ def build_gui():
             # a translated read-only preview with a badge is shown beneath it
             self.pf["bio"].insert("1.0", self.j.get("bio") or "")
             self.bio_preview = ctk.CTkLabel(left, text="", anchor="w", justify="left",
-                                            wraplength=320, text_color=T2("ink_soft"),
-                                            font=ctk.CTkFont(size=10, slant="italic"))
+                                            wraplength=280, text_color=T2("ink_soft"),
+                                            font=ctk.CTkFont(size=12, slant="italic"))
             self.bio_preview._mpt_role = "soft"
             self.bio_preview.pack(anchor="w", padx=12, pady=(0, 10))
             self._refresh_bio_preview()
 
         def load_photo(self):
-            self._photo_img = self._photo_ctkimg(160, 190)
+            self._photo_img = self._photo_ctkimg(96, 114)
             self.photo_lbl.configure(image=self._photo_img, text="")
 
         def upload_photo(self):
@@ -2219,6 +2221,7 @@ def build_gui():
             self.j["photo_filename"] = fn
             upsert_journalist(self.con, self.j)
             self.load_photo()
+            self._render_summary_card()   # hero portrait in the summary updates too
 
         def save_profile(self):
             for key, w in self.pf.items():
@@ -2259,7 +2262,8 @@ def build_gui():
                 tb.configure(state="disabled")
                 tb.update_idletasks()
                 wpx = max(60, tb.winfo_width() - 20)
-                f = tkfont.Font(family="Segoe UI", size=10)
+                fsize = getattr(tb, "_mpt_font_size", 10)
+                f = tkfont.Font(family="Segoe UI", size=fsize)
                 lines = 0
                 for para in (text or "").split("\n"):
                     lines += max(1, -(-f.measure(para) // wpx))   # ceil wrap estimate
