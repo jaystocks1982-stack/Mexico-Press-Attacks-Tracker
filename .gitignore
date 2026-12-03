@@ -1,10 +1,36 @@
-build/
-dist/
-__pycache__/
-*.spec
+# ---- Sensitive personal data (never commit) ----
+*.db
+*.db-wal
+*.db-shm
+photos/
+backups/
+ui_settings.json
+flag_header_cache_*.png
+flag_header.png
+installer_output/
 selftest_result.txt
 db_path.txt
 db_created.txt
+*.log
+*.txt
+
+# ---- Large compiled binaries / models / build output ----
+_internal/
+argos_models/
+argos_data/
+build/
+dist/
+*.exe
+*.msi
+*.pdf
+
+# ---- Python ----
+__pycache__/
 *.pyc
-ui_settings.json
-flag_header_cache*
+*.spec
+venv/
+.mptvenv/
+
+# ---- OS / editor ----
+Thumbs.db
+.DS_Store
