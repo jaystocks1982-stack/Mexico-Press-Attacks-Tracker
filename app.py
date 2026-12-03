@@ -2236,11 +2236,23 @@ def build_gui():
             self.tl_inner = ctk.CTkFrame(card, fg_color="transparent")
             self.tl_inner.pack(fill="x", padx=12, pady=(0, 10))
             self.tl_inner.bind("<Configure>", self._on_tl_resize)
+            # resizing/maximizing the dossier window itself also re-wraps the timeline
+            self.bind("<Configure>", self._on_tl_resize)
             self.render_timeline()
 
+        def _tl_wrap_width(self):
+            """Wrap width for timeline labels, computed from the CaseFileWindow's
+            own visible width (NOT tl_inner, which CTkScrollableFrame inflates to
+            fit initial child widths). The /0.85 compensates ctk.set_widget_scaling
+            (0.85) so wraplength never overshoots the card's right edge."""
+            try:
+                return max(360, int((max(self.winfo_width(), 920) - 130) / 0.85))
+            except Exception:
+                return 860
+
         def _on_tl_resize(self, e=None):
-            # re-wrap timeline text when the window is maximized
-            w = self._tl_wrap()
+            # re-wrap timeline text whenever the dossier window resizes/maximizes
+            w = self._tl_wrap_width()
 
             def fix(parent):
                 for c in parent.winfo_children():
@@ -2252,19 +2264,10 @@ def build_gui():
                     fix(c)
             fix(self.tl_inner)
 
-        def _tl_wrap(self):
-            """Current wrap width for timeline labels. Divided by 0.85 because
-            ctk.set_widget_scaling(0.85) makes CustomTkinter over-scale
-            wraplength past the card's right edge otherwise."""
-            try:
-                return max(320, int((self.tl_inner.winfo_width() - 60) / 0.85))
-            except Exception:
-                return 720
-
         def render_timeline(self):
             for w in self.tl_inner.winfo_children():
                 w.destroy()
-            wrap = self._tl_wrap()
+            wrap = self._tl_wrap_width()
             incs = incidents_for_journalist(self.con, self.j["name"])
             if not incs:
                 ctk.CTkLabel(self.tl_inner, text=ui_s("No incidents recorded for this journalist yet."),
