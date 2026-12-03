@@ -1048,6 +1048,8 @@ UI_ES = {
     "CASE FILE": "EXPEDIENTE", "KILLING ALERT": "ALERTA DE ASESINATO",
     "DISAPPEARANCE ALERT": "ALERTA DE DESAPARICIÓN",
     "SUBJECT DOSSIER & IDENTIFICATION": "EXPEDIENTE DEL SUJETO E IDENTIFICACIÓN",
+    "EDIT SUBJECT PROFILE": "EDITAR PERFIL DEL SUJETO", "SUBJECT SUMMARY": "RESUMEN DEL EXPEDIENTE",
+    "CPJ Status": "Estatus CPJ", "City & State": "Ciudad y estado",
     "CHRONOLOGICAL INCIDENT LOG": "REGISTRO CRONOLÓGICO DE INCIDENTES",
     "EVIDENCE / LINKED ARTICLES": "EVIDENCIAS / ARTÍCULOS VINCULADOS",
     # PDF dossier template strings
@@ -1966,6 +1968,7 @@ def build_gui():
             self.j = get_journalist(self.con, jid)
             self._narr_queued = set()   # in-flight async narrative translations
             self._tl_tbs = []           # narrative CTkTextboxes in the timeline
+            self._sum_tbs = []          # narrative CTkTextboxes in the summary card
             self.configure(fg_color=PAGE_BG)
             apply_icon(self)
             # outlet-targeted rows open an outlet-tailored dossier
@@ -2012,18 +2015,19 @@ def build_gui():
             body = ctk.CTkFrame(self, fg_color=T2("page"))
             body._mpt_role = "pagebg"
             body.pack(side="top", fill="both", expand=True, padx=12, pady=12)
-            body.grid_columnconfigure(0, weight=0, minsize=370)
+            body.grid_columnconfigure(0, weight=0, minsize=330)
             body.grid_columnconfigure(1, weight=1)
             body.grid_rowconfigure(0, weight=1)
-            left_col = ctk.CTkFrame(body, width=370, fg_color="transparent")
+            left_col = ctk.CTkFrame(body, width=330, fg_color="transparent")
             left_col.grid(row=0, column=0, sticky="ns", padx=(0, 10))
             left_col.grid_propagate(False)
-            left_scroll = ctk.CTkScrollableFrame(left_col, fg_color="transparent")
+            left_scroll = ctk.CTkScrollableFrame(left_col, width=330, fg_color="transparent")
             left_scroll.pack(fill="both", expand=True)
             right_scroll = ctk.CTkScrollableFrame(body, fg_color="transparent")
             right_scroll.grid(row=0, column=1, sticky="nsew")
             # resizing/maximizing the dossier window re-wraps the timeline
             self.bind("<Configure>", self._on_tl_resize)
+            self._build_summary_card(right_scroll)
             self._build_upper(left_scroll)
             self._build_timeline_card(right_scroll)
             self._build_articles_card(right_scroll)
@@ -2064,11 +2068,84 @@ def build_gui():
                              font=ctk.CTkFont(size=10, weight="bold")).pack(padx=10, pady=2)
                 p.pack(side="left", padx=4)
 
+        # ----- read-only subject summary card (top of right column) -----
+        def _build_summary_card(self, parent):
+            self.summary_card = ctk.CTkFrame(parent, fg_color=("#FDF2F4", "#2A121A"),
+                                             corner_radius=10, border_width=1,
+                                             border_color=("#FBCFE8", "#881337"))
+            self.summary_card.pack(fill="x", pady=(0, 10))
+            self.summary_inner = ctk.CTkFrame(self.summary_card, fg_color="transparent")
+            self.summary_inner.pack(fill="x", padx=12, pady=10)
+            self._render_summary_card()
+
+        def _photo_ctkimg(self, w, h):
+            """CTkImage for the subject's portrait (or placeholder) at any size."""
+            from customtkinter import CTkImage
+            fn = self.j.get("photo_filename")
+            if fn:
+                p = os.path.join(photos_dir(), fn)
+                if os.path.exists(p):
+                    from PIL import Image
+                    return CTkImage(light_image=Image.open(p), size=(w, h))
+            from PIL import Image
+            img = Image.new("RGB", (w, h), THEME["portrait_bg"])
+            return CTkImage(light_image=img, size=(w, h))
+
+        def _render_summary_card(self):
+            """Read-only dossier summary: portrait thumbnail + 2-col metadata grid
+            + full-width translated Short Bio. Refreshed on save/lang/theme."""
+            for w in self.summary_inner.winfo_children():
+                w.destroy()
+            self._sum_tbs = []
+            j = self.j
+            top = ctk.CTkFrame(self.summary_inner, fg_color="transparent")
+            top.pack(fill="x")
+            ctk.CTkLabel(top, text=ui_s("SUBJECT SUMMARY"),
+                         font=ctk.CTkFont(size=13, weight="bold"),
+                         text_color=("#881337", "#FBCFE8")).pack(anchor="w", pady=(0, 6))
+            row = ctk.CTkFrame(top, fg_color="transparent")
+            row.pack(fill="x")
+            self._sum_img = self._photo_ctkimg(72, 86)
+            ctk.CTkLabel(row, image=self._sum_img, text="").pack(side="left", padx=(0, 10))
+            grid = ctk.CTkFrame(row, fg_color="transparent")
+            grid.pack(side="left", fill="both", expand=True)
+            grid.grid_columnconfigure(1, weight=1)
+            grid.grid_columnconfigure(3, weight=1)
+            meta = [
+                (ui_s("Name"), j.get("name") or "—"),
+                (ui_s("Age / Birth Year"), j.get("age") or "—"),
+                (ui_s("City & State"), " · ".join(x for x in [j.get("city"), j.get("state")] if x) or "—"),
+                (ui_s("Outlet"), j.get("outlet") or "—"),
+                (ui_s("Role"), s_tr(j.get("role_title") or "—")),
+                (ui_s("Beat"), s_tr(j.get("beat") or "—")),
+                (ui_s("Gender"), s_tr(j.get("gender") or "Unspecified")),
+                (ui_s("Vulnerable group"), s_tr(j.get("vulnerable_group") or "None / Unspecified")),
+                (ui_s("CPJ Status"), s_tr(j.get("cpj_documented") or "No")),
+                (ui_s("CARTA ID"), j.get("carta_id") or "—"),
+            ]
+            for i, (lab, val) in enumerate(meta):
+                r, c = divmod(i, 2)
+                ctk.CTkLabel(grid, text=lab + ":", anchor="w",
+                             font=ctk.CTkFont(size=10, weight="bold"),
+                             text_color=("#881337", "#F9A8D4")).grid(row=r, column=2 * c, sticky="w", padx=(0, 4), pady=2)
+                ctk.CTkLabel(grid, text=str(val), anchor="w",
+                             font=ctk.CTkFont(size=10)).grid(row=r, column=2 * c + 1, sticky="w", padx=(0, 10), pady=2)
+            # full-width, non-editable, word-wrapped, auto-translated Short Bio
+            ctk.CTkLabel(self.summary_inner, text=ui_s("Short Bio"), anchor="w",
+                         font=ctk.CTkFont(size=11, weight="bold"),
+                         text_color=("#881337", "#FBCFE8")).pack(anchor="w", pady=(8, 2))
+            bio = ctk.CTkTextbox(self.summary_inner, wrap="word", activate_scrollbars=False,
+                                 fg_color="transparent", border_width=0, height=20)
+            bio.pack(fill="x", pady=(0, 4))
+            bio.configure(state="disabled")
+            self._sum_tbs.append(bio)
+            self._narr_set(bio, j.get("bio") or "", "journalists", self.jid, "bio")
+
         # ----- left column: subject dossier & identification -----
         def _build_upper(self, parent):
             left = self._card(parent)
             left.pack(fill="x", pady=(0, 10))
-            ctk.CTkLabel(left, text=ui_s("SUBJECT DOSSIER & IDENTIFICATION"),
+            ctk.CTkLabel(left, text=ui_s("EDIT SUBJECT PROFILE"), wraplength=290, anchor="w",
                          font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
             self.portrait_box = ctk.CTkFrame(left, width=160, height=190, fg_color=T2("portrait_bg"), corner_radius=8)
             self.portrait_box._mpt_role = "portrait"
@@ -2127,17 +2204,8 @@ def build_gui():
             self._refresh_bio_preview()
 
         def load_photo(self):
-            fn = self.j.get("photo_filename")
-            if fn:
-                p = os.path.join(photos_dir(), fn)
-                if os.path.exists(p):
-                    from PIL import Image
-                    from customtkinter import CTkImage
-                    img = Image.open(p)
-                    self._photo_img = CTkImage(light_image=img, size=(160, 190))
-                    self.photo_lbl.configure(image=self._photo_img, text="")
-                    return
-            self.photo_lbl.configure(image=self._ph_img, text="")
+            self._photo_img = self._photo_ctkimg(160, 190)
+            self.photo_lbl.configure(image=self._photo_img, text="")
 
         def upload_photo(self):
             path = filedialog.askopenfilename(parent=self, filetypes=[("Images", "*.jpg *.jpeg *.png")])
@@ -2164,6 +2232,7 @@ def build_gui():
             self.title(ui_s("Case File — ") + (self.j["name"] or ""))
             self.banner_name.configure(text=self.j["name"] or ui_s("Journalist"))
             self._refresh_banner()
+            self._render_summary_card()   # live-sync the read-only top card
             self._refresh_bio_preview()
             messagebox.showinfo("Profile saved", "Journalist profile saved.")
 
@@ -2270,6 +2339,7 @@ def build_gui():
             except Exception:
                 pass
             self._refresh_banner()
+            self._render_summary_card()
             self.render_timeline()
             self.render_articles()
             self._refresh_bio_preview()
@@ -2293,7 +2363,7 @@ def build_gui():
             tl_inner, which the scrollable frame inflates). The /0.85 compensates
             ctk.set_widget_scaling(0.85) so wraplength never overshoots the card."""
             try:
-                return max(360, int((max(self.winfo_width(), 1100) - 500) / 0.85))
+                return max(360, int((max(self.winfo_width(), 1100) - 460) / 0.85))
             except Exception:
                 return 640
 
@@ -2314,7 +2384,7 @@ def build_gui():
                     fix(c)
             fix(tl)
             # narrative textboxes re-fit their height to the wrapped text
-            for tb in getattr(self, "_tl_tbs", []):
+            for tb in getattr(self, "_tl_tbs", []) + getattr(self, "_sum_tbs", []):
                 try:
                     if tb.winfo_exists():
                         self._set_tb_text(tb, tb.get("1.0", "end").rstrip("\n"))
@@ -2496,10 +2566,11 @@ def build_gui():
             self.configure(fg_color=T2("page"))
             apply_theme_to(self)
             self._refresh_banner()      # status pills use THEME["doc_pills"]
+            self._render_summary_card() # burgundy card colors follow the theme
             self.render_timeline()      # sub-cards + badges use THEME live
             self.render_articles()
             # narrative textboxes stay borderless/transparent in both themes
-            for tb in getattr(self, "_tl_tbs", []):
+            for tb in getattr(self, "_tl_tbs", []) + getattr(self, "_sum_tbs", []):
                 try:
                     if tb.winfo_exists():
                         tb.configure(fg_color="transparent", border_width=0)
