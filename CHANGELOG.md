@@ -1,0 +1,31 @@
+# Changelog
+
+## v2.0.0 — 2026-12-05
+
+Major UI/UX overhaul and performance release.
+
+### UI / UX
+- Modern LinkedIn-inspired card-and-rail interface: slim 56px top navigation bar (emblem, auto-sizing nav pills with active indicator, global search, EN|ES + Dark/Light pills, flag chip), Light (`#F4F2EE`/`#FFFFFF`) and Dark (`#0D1117`/`#1B1F23`) palettes with hairline `1px` card borders.
+- Records view: new **Card Feed** (default) with LinkedIn-style incident cards (avatar, clickable name, attack pill, narrative, source link) plus the dense **Table View** one click away; three-column layout with right-rail **Dashboard Metrics** and **Quick Dossiers** cards.
+- New **Journalists (Periodistas)** directory tab: alphabetical, searchable, sortable; columns for name, state, city, outlet, role, gender, vulnerable group, incident count, CPJ/CARTA; click opens the dossier.
+- Case File dossiers: two-column police-file layout, read-only subject summary card, chronological (most-recent-first) incident log, clickable source links inside cards and in PDF exports, zero horizontal clipping.
+
+### Performance
+- Native PyInstaller splash screen (`assets/splash.png`) with `pyi_splash` progress text; `iconbitmap` re-applied after splash close.
+- Zero-freeze startup: background matplotlib/numpy preload, idle tab warm-up, lazy Overview chart build.
+- Persistent tab containers (no widget rebuilds on tab switch), per-tab dirty flags, chart cache keyed by (db mutation, theme, language) with Agg raster snapshots and `path.simplify`.
+- Debounced (120 ms) search inputs, debounced dossier resize, coalesced mouse-wheel, clamped scroll bounds (no overscroll), unified `CTkScrollbar` everywhere.
+
+### Analytics
+- Overview expanded to **10 charts**, including the customizable **Packed Bubble chart** (deterministic 2D circle packing, area ∝ count, adjustable spacing, 4 palettes, count/unique-journalist metrics, top-N & min-count filters, custom title, fitted in-bubble labels, scrollable legend, hover/click tooltips, 300-DPI PNG export).
+
+### Data integrity
+- Non-destructive SQLite migrations; startup **duplicate-dossier merge** with timestamped `backups\` snapshot (merges same name+outlet / empty shells, repoints `incidents.journalist_id`, never touches incident records).
+- Entity linking by `journalist_id` with disambiguated autocomplete, linked-profile pill, and same-name collision dialog.
+- WAL mode + busy timeout, SSRF-safe URL opening, XML-escaped PDF export, validated JSON import.
+
+### Offline i18n
+- Bilingual EN|ES UI plus offline Argos Translate neural translation of narrative fields with a non-destructive SQLite translation cache and "(Translated)" badges; edit mode always shows originals.
+
+## v1.0.0 — initial public release
+- Bilingual README, MIT LICENSE, per-user installer, incident records, case-file dossiers, 9-chart Overview, Dark/Light mode, offline EN↔ES narrative translation.

@@ -7,11 +7,21 @@ Aplicación de escritorio local y privada para documentar ataques contra periodi
 
 ---
 
+## What's new in v2.0.0
+
+- **Modern LinkedIn-inspired card-and-rail UI** — slim 56px top navigation bar, three-column Records view with a **Card Feed** (LinkedIn-style incident cards) and dense **Table View**, right-rail Dashboard Metrics + Quick Dossiers, hairline `1px` card system in both Light and Dark modes.
+- **Instant startup** — native PyInstaller splash screen with live progress text, zero-freeze asynchronous startup (background matplotlib preload, idle warm-up, dirty-flag tab caching).
+- **Persistent-tab architecture** — tabs never rebuild on switch; scroll positions are clamped (no overscroll whitespace) and every scrollbar is a unified sleek `CTkScrollbar`.
+- **New Journalists (Periodistas) directory tab** — alphabetical, searchable, sortable dossier table with incident counts and CPJ/CARTA status; one click opens the Case File. Includes duplicate-dossier merge protection (startup migration with timestamped backups) and entity linking by `journalist_id`, so same-name journalists never merge accidentally.
+- **Expanded 10-chart Overview (Vista general)** — bar, pie/donut, Mexico choropleth map, timeline, heatmap, escalation, gaps & roles, line graph, bubble chart, and a fully customizable **2D Packed Bubble chart** (circle packing with area ∝ count, adjustable spacing, palettes, top-N/min-count filters, in-bubble fitted labels, scrollable legend, hover tooltips), all theme-aware, bilingual, filterable, and exportable at 300 DPI.
+- **Case File dossiers** — chronological (most-recent-first) incident log, source links inside every card and in PDF exports, read-only subject summary card, no horizontal clipping at any DPI.
+
 ## Features / Características
 
 - **Incident records** — date, state/municipality, journalist or news outlet target, attack type, alleged perpetrator, verification status, source URL, notes; target type (Journalist / News Outlet), gender, conditional gender-based-violence tracking, vulnerable-group tagging.
 - **Case File dossiers** — per-subject police-file style window: portrait, profile, CPJ/CARTA documentation, chronological incident log, linked articles, and one-click PDF export (with © attribution footer).
-- **Overview dashboard** — 9 interactive Matplotlib charts (bar, pie, Mexico choropleth map with hotspots, timeline, heatmap, escalation, gaps & roles, line graph, bubble chart), all filterable and exportable as 300-DPI PNG.
+- **Overview dashboard** — 10 interactive Matplotlib charts (bar, pie/donut, Mexico choropleth map with hotspots, timeline, heatmap, escalation, gaps & roles, line graph, bubble chart, packed bubble chart), all filterable and exportable as 300-DPI PNG.
+- **Journalists directory** — alphabetical Periodistas tab with search, sorting, incident counts, and one-click dossier opening.
 - **Dark / Light mode** — instant in-place theme toggle, persisted in `ui_settings.json`.
 - **Bilingual EN | ES** — full UI/structured-field translation plus **offline neural translation** of narrative text (notes, bios, perpetrator details, article titles) via bundled Argos Translate models; originals are never overwritten (cached translations in SQLite, background translation, "(Translated)" badge).
 - **Privacy-first** — 100% offline, no accounts, no telemetry. Data lives next to the app (per-user folder when installed).
@@ -22,7 +32,7 @@ Aplicación de escritorio local y privada para documentar ataques contra periodi
 
 Download the latest installer from **GitHub Releases**:
 
-👉 `MexicoPressTracker_Setup_v1.0.0.exe`
+👉 `MexicoPressTracker_Setup_v2.0.0.exe`
 
 Run it and follow the prompts. It installs per-user (no admin rights needed) and creates a Start Menu / optional Desktop shortcut. Your data (`incidents.db`, `photos/`) is stored in `%LOCALAPPDATA%\MexicoPressTracker`.
 
