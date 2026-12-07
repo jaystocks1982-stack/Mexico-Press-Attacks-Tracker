@@ -7,7 +7,7 @@ Aplicación de escritorio local y privada para documentar ataques contra periodi
 
 ---
 
-## What's new in v2.0.0
+## What's new in v2.1.0
 
 - **Modern LinkedIn-inspired card-and-rail UI** — slim 56px top navigation bar, three-column Records view with a **Card Feed** (LinkedIn-style incident cards) and dense **Table View**, right-rail Dashboard Metrics + Quick Dossiers, hairline `1px` card system in both Light and Dark modes.
 - **Instant startup** — native PyInstaller splash screen with live progress text, zero-freeze asynchronous startup (background matplotlib preload, idle warm-up, dirty-flag tab caching).
@@ -32,7 +32,7 @@ Aplicación de escritorio local y privada para documentar ataques contra periodi
 
 Download the latest installer from **GitHub Releases**:
 
-👉 `MexicoPressTracker_Setup_v2.0.0.exe`
+👉 `MexicoPressTracker_Setup_v2.1.0.exe`
 
 Run it and follow the prompts. It installs per-user (no admin rights needed) and creates a Start Menu / optional Desktop shortcut. Your data (`incidents.db`, `photos/`) is stored in `%LOCALAPPDATA%\MexicoPressTracker`.
 

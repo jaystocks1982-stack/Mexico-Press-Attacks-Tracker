@@ -7,7 +7,7 @@ rem the x64 exe runs fine on Windows 11 ARM64 via emulation).
 set "PY=C:\mptvenv\Scripts\python.exe"
 
 echo Building MexicoPressTracker (onedir, then flattened into %TARGET%)...
-"%PY%" -m PyInstaller --clean --noconfirm --onedir --noconsole --name MexicoPressTracker --icon=app_icon.ico --splash "assets\splash.png" --collect-all circlify --collect-all customtkinter --collect-all matplotlib --collect-all PIL --collect-all reportlab --collect-all bs4 --collect-all argostranslate --collect-all ctranslate2 --collect-all minisbd --collect-all onnxruntime --collect-all sentencepiece --collect-all sacremoses --collect-all filelock --collect-all packaging --collect-all click --collect-all joblib --collect-all tqdm --collect-all regex --add-data "mexico_states.geojson;." --add-data "app_icon.ico;." --add-data "mexico_flag_source.jpg;." --add-data "theme_burgundy.json;." app.py
+"%PY%" -m PyInstaller --clean --noconfirm --onedir --noconsole --name MexicoPressTracker --icon=app_icon.ico --manifest "dpi_aware.manifest" --splash "assets\splash.png" --collect-all circlify --collect-all customtkinter --collect-all matplotlib --collect-all PIL --collect-all reportlab --collect-all bs4 --collect-all argostranslate --collect-all ctranslate2 --collect-all minisbd --collect-all onnxruntime --collect-all sentencepiece --collect-all sacremoses --collect-all filelock --collect-all packaging --collect-all click --collect-all joblib --collect-all tqdm --collect-all regex --add-data "mexico_states.geojson;." --add-data "app_icon.ico;." --add-data "mexico_flag_source.jpg;." --add-data "theme_burgundy.json;." app.py
 if errorlevel 1 (
   echo ERROR: PyInstaller build failed.
   pause

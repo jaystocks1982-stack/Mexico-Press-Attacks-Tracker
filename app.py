@@ -14,11 +14,21 @@ running from source). Override with the MPT_DB_PATH environment variable.
 
 # Enable Windows High-DPI scaling at startup, before any Tk root window exists,
 # so the whole Tkinter/CustomTkinter interface renders cleanly on 4K monitors.
+# PerMonitorV2 first (matches the exe manifest in build_exe.bat, so the
+# PyInstaller bootloader and the app share one DPI mode from millisecond zero);
+# fall back to per-monitor, then system DPI awareness.
 try:
     import ctypes
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+    try:
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    except Exception:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
 except Exception:
-    pass
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+    except Exception:
+        pass
 
 # Stable AppUserModelID so Windows uses our custom icon in taskbar/alt-tab.
 try:
@@ -79,7 +89,7 @@ def _splash_close():
             pass
 
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 
 # ---------------- Reference data (mirrors index.html) ----------------
@@ -1413,6 +1423,9 @@ UI_ES = {
     "Search journalists...": "Buscar periodistas...",
     "No journalist profiles yet.": "Aún no hay perfiles de periodistas.",
     "Packed bubbles": "Burbujas empaquetadas",
+    "Add Incident": "Agregar incidente", "Add incident": "Agregar incidente",
+    "Edit Incident": "Editar incidente",
+    "Edit Profile": "Editar perfil", "Save": "Guardar", "Cancel": "Cancelar",
     "Search...": "Buscar...",
     "Dashboard Metrics": "Métricas del panel", "Quick Dossiers": "Expedientes rápidos",
     "Card Feed": "Vista de tarjetas", "Table View": "Vista de tabla",
@@ -2008,7 +2021,26 @@ def build_gui():
     PRIMARY_BLUE = PRIMARY
     PRIMARY_BLUE_HOVER = PRIMARY_HOVER
 
+    # Editorial typography (mexicopressmonitor.org style): crisp Georgia serif
+    # headings + highly legible Segoe UI body. Tuple fonts on widgets flagged
+    # with _mpt_keep_font = True are preserved by scale_ctk_fonts.
+    FONT_TITLE = ("Georgia", 20, "bold")
+    FONT_H1 = ("Georgia", 18, "bold")
+    FONT_H2 = ("Georgia", 16, "bold")
+    FONT_BODY = ("Segoe UI", 14)
+    FONT_UI = ("Segoe UI", 13)
+    FONT_UI_B = ("Segoe UI", 13, "bold")
+    FONT_SM = ("Segoe UI", 12)
+    FONT_SM_B = ("Segoe UI", 12, "bold")
+    FONT_H3 = ("Georgia", 15, "bold")      # incident card date headers
+    FONT_SEC = ("Georgia", 14, "bold")      # dossier section headers
+    FONT_NUM = ("Georgia", 18, "bold")     # KPI bar numbers
+    FONT_CELL = ("Segoe UI", 14)           # table cell body
+    FONT_NAME = ("Georgia", 14, "bold")    # table journalist/name column
+
     def make_secondary_btn(master, text, command=None, **kw):
+        kw.setdefault("font", FONT_UI)
+        kw.setdefault("height", 34)
         opts = dict(fg_color=T2("card"), hover_color=T2("sec_hover"), text_color=T2("ink_soft"),
                     text_color_disabled=T2("sec_disabled_text"), border_color=T2("sec_border"),
                     border_width=1)
@@ -2018,6 +2050,8 @@ def build_gui():
         return btn
 
     def make_primary_btn(master, text, bg, hover, command=None, **kw):
+        kw.setdefault("font", FONT_UI_B)
+        kw.setdefault("height", 34)
         kw.setdefault("fg_color", bg)
         kw.setdefault("hover_color", hover)
         kw.setdefault("text_color", "#FFFFFF")
@@ -2091,15 +2125,17 @@ def build_gui():
         labels/entries/dropdowns/buttons, 11px for secondary/filter controls."""
         targets = (ctk.CTkButton, ctk.CTkLabel, ctk.CTkEntry, ctk.CTkComboBox,
                    ctk.CTkTextbox, ctk.CTkTabview)
-        f = ctk.CTkFont(size=base_px)
-        fs = ctk.CTkFont(size=small_px)
+        f = ctk.CTkFont(family="Segoe UI", size=base_px)
+        fs = ctk.CTkFont(family="Segoe UI", size=small_px)
         small_ids = {id(x) for x in small}
         for child in w.winfo_children():
             if isinstance(child, targets):
-                try:
-                    child.configure(font=fs if id(child) in small_ids else f)
-                except Exception:
-                    pass
+                # widgets with an explicit editorial tuple font keep it
+                if not getattr(child, "_mpt_keep_font", False):
+                    try:
+                        child.configure(font=fs if id(child) in small_ids else f)
+                    except Exception:
+                        pass
             scale_ctk_fonts(child, base_px, small_px, small)
 
     class RecordTable(ctk.CTkFrame):
@@ -2111,9 +2147,9 @@ def build_gui():
                 ("source", "Source", 0.12)]
         # 9pt Segoe UI base font (Tk needs integer pt; scales with system DPI
         # via SetProcessDpiAwareness at the top of this file)
-        CELL_FONT = ("Segoe UI", 9)
-        HEAD_FONT = ("Segoe UI", 9, "bold")
-        ROW_HEIGHT = 38  # px per row (font line + vertical padding)
+        CELL_FONT = FONT_CELL
+        HEAD_FONT = ("Georgia", 13, "bold")
+        ROW_HEIGHT = 40  # px per row (font line + vertical padding)
         # (light, dark) pairs for every tk widget in the table - resolved via cur()
         # on theme switch, so rows never need re-rendering and contrast stays crisp
         ROW_EVEN = ("#FFFFFF", "#1B1F23")
@@ -2161,7 +2197,7 @@ def build_gui():
             self.header.pack(fill="x", padx=(0, 16))
             for i, (key, title, frac) in enumerate(self.COLS):
                 lbl = tk.Label(self.header, text=title, font=self.HEAD_FONT,
-                               bg=self.BG_HEAD, fg=THEME["ink"], anchor="w", padx=10, pady=7,
+                               bg=self.BG_HEAD, fg=THEME["ink"], anchor="w", padx=10, pady=10,
                                cursor="hand2")
                 lbl.grid(row=0, column=i, sticky="ew")
                 self.header.grid_columnconfigure(i, weight=0, minsize=self.col_px[key])
@@ -2269,7 +2305,7 @@ def build_gui():
                     pill = tk.Frame(cell, bg=cur(pair[0]))
                     pill._mpt_pill = True
                     pill._mpt_bg = pair[0]
-                    lbl = tk.Label(pill, text=vals[key], font=("Segoe UI", 8, "bold"),
+                    lbl = tk.Label(pill, text=vals[key], font=("Segoe UI", 10, "bold"),
                                    fg=cur(pair[1]), bg=cur(pair[0]), anchor="w", padx=8, pady=2)
                     lbl._mpt_fg = pair[1]
                     lbl._mpt_bg = pair[0]
@@ -2301,7 +2337,7 @@ def build_gui():
                         widgets.append(p)
                     kill = rec["type"] == "Killing"
                     fg_t = self.TXT_KILL if kill else self.TXT_MAIN
-                    lbl = tk.Label(holder, text=name, font=("Segoe UI", 9, "bold"),
+                    lbl = tk.Label(holder, text=name, font=FONT_NAME,
                                    fg=cur(fg_t), bg=base, anchor="w", justify="left", padx=6, pady=7)
                     lbl._mpt_fg = fg_t
                     lbl._mpt_kill = kill
@@ -2310,7 +2346,7 @@ def build_gui():
                     widgets = tuple(widgets)
                 else:
                     lbl = tk.Label(cell, text=vals[key], font=self.CELL_FONT, fg=cur(self.TXT_CELL),
-                                   bg=base, anchor="w", justify="left", padx=10, pady=7)
+                                   bg=base, anchor="w", justify="left", padx=10, pady=10)
                     lbl._mpt_fg = self.TXT_CELL
                     lbl.pack(fill="both", expand=True)
                     widgets = (cell, lbl)
@@ -2441,9 +2477,9 @@ def build_gui():
                 row.grid_columnconfigure(i, weight=0, minsize=self.col_px[key])
                 bold = key == "name"
                 lbl = tk.Label(cell, text=vals[key],
-                               font=("Segoe UI", 9, "bold") if bold else self.CELL_FONT,
+                               font=FONT_NAME if bold else self.CELL_FONT,
                                fg=cur(self.TXT_MAIN if bold else self.TXT_CELL), bg=base,
-                               anchor="w", justify="left", padx=10, pady=7)
+                               anchor="w", justify="left", padx=10, pady=10)
                 lbl._mpt_fg = self.TXT_MAIN if bold else self.TXT_CELL
                 lbl.pack(fill="both", expand=True)
                 if bold:
@@ -2478,12 +2514,14 @@ def build_gui():
             self._bare = bare
             self._per_row = per_row
             # bar_parent lets the main nav bar live inside the 56px top nav bar.
-            # Auto-sized container: no fixed height, NO pack_propagate(False), and
-            # bg_color="transparent" so nothing is ever truncated or notched.
+            # Auto-sized container: no fixed height, NO pack_propagate(False).
+            # bg_color is set explicitly to the surface behind the bar (nav card for
+            # the bare top nav, page canvas otherwise) so rounded corners never
+            # render transparent corner ears.
             host = bar_parent if bar_parent is not None else self
             self.bar = ctk.CTkFrame(host,
                                     fg_color=("transparent" if bare else ("#EAE8E3", "#1E2329")),
-                                    bg_color="transparent",
+                                    bg_color=(T2("card") if bare else ("#F4F2EE", "#121518")),
                                     corner_radius=(0 if bare else 18), border_width=0)
             if bar_parent is not None:
                 self.bar.pack(side="left", padx=(2, 0), pady=2)
@@ -2503,9 +2541,10 @@ def build_gui():
             # auto-sizing pill: width computed from the label length (CTk cannot
             # auto-size with width=None), so every label shows its full text
             idx = len(self._btns)
-            btn = ctk.CTkButton(self.bar, text=name, border_width=0, corner_radius=16,
-                                bg_color="transparent",
-                                width=max(96, 8 * len(name) + 56), height=32,
+            btn = ctk.CTkButton(self.bar, text=name, border_width=0, corner_radius=17,
+                                bg_color=(T2("card") if self._bare else ("#EAE8E3", "#1E2329")),
+                                font=FONT_UI,
+                                width=max(110, 9 * len(name) + 64), height=34,
                                 command=lambda n=name: self.set(n))
             if self._per_row:
                 # wrapping grid (e.g. 2 rows of 5 chart pills) - nothing off-screen
@@ -2541,9 +2580,11 @@ def build_gui():
         def _style(self):
             for n, btn in self._btns.items():
                 if n == self.current:
-                    btn.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"), text_color="#FFFFFF")
+                    btn.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"), text_color="#FFFFFF",
+                                  font=FONT_UI_B)
                 else:
-                    btn.configure(fg_color="transparent", hover_color=T2("sub"), text_color=T2("track_text"))
+                    btn.configure(fg_color="transparent", hover_color=T2("sub"), text_color=T2("track_text"),
+                                  font=FONT_UI)
             # move the 3px active indicator bar under the current button (works
             # for both packed rows and the wrapping grid)
             try:
@@ -2558,7 +2599,8 @@ def build_gui():
                 pass
 
         def apply_theme(self):
-            self.bar.configure(fg_color=("transparent" if self._bare else ("#EAE8E3", "#1E2329")))
+            self.bar.configure(fg_color=("transparent" if self._bare else ("#EAE8E3", "#1E2329")),
+                               bg_color=(T2("card") if self._bare else ("#F4F2EE", "#121518")))
             self._style()
 
     ROLES = ["Reporter", "Editor", "Founder", "Owner", "Photojournalist", "Columnist",
@@ -2575,10 +2617,70 @@ def build_gui():
         d.ellipse((30, 85, 130, 190), fill=THEME["portrait_fill"])    # shoulders
         return CTkImage(light_image=img, size=(160, 190))
 
+    class ProfileEditDialog(ctk.CTkToplevel):
+        """Centered modal with the journalist profile editor (portrait upload,
+        CPJ/CARTA documentation, all profile inputs, bio). Saves through
+        CaseFileWindow.save_profile, then closes and refreshes the dossier."""
+
+        def __init__(self, cfw):
+            super().__init__(cfw)
+            self.cfw = cfw
+            self.configure(fg_color=T2("page"))
+            apply_icon(self)
+            self.title(ui_s("Edit Profile"))
+            # centered 760x620 modal (no .resizable() call: known CTkToplevel/Windows
+            # bug where .resizable() prevents the window from appearing)
+            self.minsize(720, 560)
+            self.update_idletasks()
+            _w, _h = 760, 620
+            _x = max(0, (self.winfo_screenwidth() - _w) // 2)
+            _y = max(40, (self.winfo_screenheight() - _h) // 3)
+            self.geometry("%dx%d+%d+%d" % (_w, _h, _x, _y))
+            card = ctk.CTkFrame(self, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
+            card._mpt_role = "card"
+            card.pack(fill="both", expand=True, padx=12, pady=12)
+            _t = ctk.CTkLabel(card, text=ui_s("EDIT SUBJECT PROFILE"), anchor="w",
+                              font=FONT_H2)
+            _t._mpt_keep_font = True
+            _t.pack(anchor="w", padx=14, pady=(12, 8))
+            scroll = ctk.CTkScrollableFrame(card, fg_color=T2("card"))
+            scroll._mpt_role = "card"
+            scroll.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+            theme_scroll(scroll, T2("card"))
+            _bind_clamped_wheel(scroll)
+            cfw.app._scrolls.append((scroll, "card"))
+            cfw.pf = {}
+            cfw._build_profile_fields(scroll)
+            cfw.load_photo()
+            btnrow = ctk.CTkFrame(card, fg_color="transparent")
+            btnrow.pack(fill="x", padx=10, pady=10)
+            make_primary_btn(btnrow, ui_s("Save"), PRIMARY_CRIMSON, PRIMARY_CRIMSON_HOVER,
+                             height=34, corner_radius=18, command=self.save).pack(side="left")
+            make_secondary_btn(btnrow, ui_s("Cancel"), height=34, command=self.close).pack(side="left", padx=8)
+            scale_ctk_fonts(self, base_px=13, small_px=12, small=cfw.app.small)
+            try:
+                self.grab_set()
+            except Exception:
+                pass
+            self.protocol("WM_DELETE_WINDOW", self.close)
+            self.after(150, lambda: (self.lift(), self.focus_force()))
+
+        def save(self):
+            self.cfw.save_profile()
+            self.close()
+
+        def close(self):
+            self.cfw._profile_dialog = None
+            try:
+                self.destroy()
+            except Exception:
+                pass
+
     class CaseFileWindow(ctk.CTkToplevel):
-        """Modern investigative dossier: dark header banner with status pills,
-        portrait+documentation card beside a compact profile card, timeline card,
-        articles card, sticky action bar."""
+        """Modern investigative dossier: card-framed header banner with status pills,
+        full-width read-only summary card, chronological incident log, articles card,
+        sticky action bar. Profile editing lives in the ProfileEditDialog modal."""
 
         def __init__(self, app, jid):
             super().__init__(app)
@@ -2601,21 +2703,24 @@ def build_gui():
             # no .resizable()/.transient() here - see open_case_file_by_name note
 
             # ---- top header banner (card-framed, theme-aware) ----
-            banner = ctk.CTkFrame(self, fg_color=T2("card"), corner_radius=0, height=76)
+            banner = ctk.CTkFrame(self, fg_color=T2("card"), corner_radius=0, height=92)
             banner.pack(side="top", fill="x")
             banner.pack_propagate(False)
             head_txt = ctk.CTkFrame(banner, fg_color="transparent")
             head_txt.pack(side="left", padx=16)
             self.case_tag = ctk.CTkLabel(head_txt, text=ui_s("CASE FILE") + " · " + (self.jid or "").upper(),
                                          text_color="#F59E0B", anchor="w",
-                                         font=ctk.CTkFont(family="Consolas", size=10, weight="bold"))
+                                         font=("Segoe UI", 11, "bold"))
             self.case_tag.pack(anchor="w")
             self.banner_name = ctk.CTkLabel(head_txt, text=self.j["name"] or ui_s("Journalist"),
                                             text_color=T2("ink"), anchor="w",
-                                            font=ctk.CTkFont(size=16, weight="bold"))
+                                            font=("Georgia", 22, "bold"))
             self.banner_name._mpt_role = "ink"
+            self.banner_name._mpt_keep_font = True
             self.banner_name.pack(anchor="w")
-            self.banner_sub = ctk.CTkLabel(head_txt, text="", text_color=T2("muted"), anchor="w")
+            self.banner_sub = ctk.CTkLabel(head_txt, text="", text_color=T2("muted"), anchor="w",
+                                           font=("Segoe UI", 14))
+            self.banner_sub._mpt_keep_font = True
             self.banner_sub.pack(anchor="w")
             self.pills_wrap = ctk.CTkFrame(banner, fg_color="transparent")
             self.pills_wrap.pack(side="right", padx=16)
@@ -2626,32 +2731,23 @@ def build_gui():
             bar._mpt_role = "card"
             bar.pack(side="bottom", fill="x")
             bar.pack_propagate(False)
-            make_primary_btn(bar, ui_s("Save Profile"), PRIMARY_CRIMSON, PRIMARY_CRIMSON_HOVER,
-                             height=30, command=self.save_profile).pack(side="left", padx=(12, 6), pady=10)
             make_primary_btn(bar, ui_s("Save Case File as PDF..."), PRIMARY_BLUE, PRIMARY_BLUE_HOVER,
-                             height=30, command=self.save_pdf).pack(side="left", padx=6, pady=10)
-            make_secondary_btn(bar, ui_s("Close"), height=30, command=self.destroy).pack(side="right", padx=12, pady=10)
+                             height=34, command=self.save_pdf).pack(side="left", padx=(12, 6), pady=10)
+            make_secondary_btn(bar, ui_s("Close"), height=34, command=self.destroy).pack(side="right", padx=12, pady=10)
 
-            # ---- two-column body (left dossier 370px | right log, both scrollable) ----
+            # ---- single full-width scrollable body (read-only dossier; editing
+            # ---- happens in the ProfileEditDialog modal) ----
             body = ctk.CTkFrame(self, fg_color=T2("page"))
             body._mpt_role = "pagebg"
             body.pack(side="top", fill="both", expand=True, padx=12, pady=12)
-            body.grid_columnconfigure(0, weight=0, minsize=330)
-            body.grid_columnconfigure(1, weight=1)
+            body.grid_columnconfigure(0, weight=1)
             body.grid_rowconfigure(0, weight=1)
-            left_col = ctk.CTkFrame(body, width=330, fg_color="transparent")
-            left_col.grid(row=0, column=0, sticky="ns", padx=(0, 10))
-            left_col.grid_propagate(False)
-            left_scroll = ctk.CTkScrollableFrame(left_col, width=330, fg_color=T2("page"))
-            left_scroll.pack(fill="both", expand=True)
             right_scroll = ctk.CTkScrollableFrame(body, fg_color=T2("page"))
-            right_scroll.grid(row=0, column=1, sticky="nsew")
-            self.left_scroll = left_scroll
+            right_scroll.grid(row=0, column=0, sticky="nsew")
+            self.left_scroll = None
             self.right_scroll = right_scroll
-            theme_scroll(left_scroll, T2("page"))   # no white canvas bleed in Dark Mode
-            theme_scroll(right_scroll, T2("page"))
+            theme_scroll(right_scroll, T2("page"))   # no white canvas bleed in Dark Mode
             # clamp wheel scrolling: no overscroll/whitespace at either edge
-            _bind_clamped_wheel(left_scroll)
             _bind_clamped_wheel(right_scroll)
             # resizing/maximizing the dossier window re-wraps the timeline (debounced)
             self._tl_resize_after = None
@@ -2660,11 +2756,11 @@ def build_gui():
             # coalesce rapid wheel scrolls: native CTk scrolling still runs (no
             # "break"), we only debounce our own re-wrap side effects
             self.bind("<MouseWheel>", self._on_dossier_wheel, add="+")
+            self.pf = {}
             self._build_summary_card(right_scroll)
-            self._build_upper(left_scroll)
             self._build_timeline_card(right_scroll)
             self._build_articles_card(right_scroll)
-            self.load_photo()
+            self._profile_dialog = None
 
         def _card(self, parent):
             c = ctk.CTkFrame(parent, fg_color=T2("card"), corner_radius=10,
@@ -2675,9 +2771,9 @@ def build_gui():
         def _pill(self, parent, text):
             val = s_raw(text.split(": ", 1)[-1])
             bg, fg = DP2.get(val, (T2("border"), T2("track_text")))
-            p = ctk.CTkFrame(parent, fg_color=bg, corner_radius=999, height=24)
+            p = ctk.CTkFrame(parent, fg_color=bg, corner_radius=999, height=28)
             ctk.CTkLabel(p, text=text, text_color=fg,
-                         font=ctk.CTkFont(size=10, weight="bold")).pack(padx=10, pady=2)
+                         font=FONT_SM_B).pack(padx=10, pady=3)
             return p
 
         def _refresh_banner(self):
@@ -2696,9 +2792,9 @@ def build_gui():
             if any(r["type"] == "Disappearance" for r in incs):
                 alerts.append(ui_s("DISAPPEARANCE ALERT"))
             for a in alerts:
-                p = ctk.CTkFrame(self.pills_wrap, fg_color="#991B1B", corner_radius=999, height=24)
+                p = ctk.CTkFrame(self.pills_wrap, fg_color="#991B1B", corner_radius=999, height=28)
                 ctk.CTkLabel(p, text="⚠ " + a, text_color="#FFFFFF",
-                             font=ctk.CTkFont(size=10, weight="bold")).pack(padx=10, pady=2)
+                             font=FONT_SM_B).pack(padx=10, pady=3)
                 p.pack(side="left", padx=4)
 
         # ----- read-only subject summary card (top of right column) -----
@@ -2734,7 +2830,7 @@ def build_gui():
             top = ctk.CTkFrame(self.summary_inner, fg_color="transparent")
             top.pack(fill="x")
             ctk.CTkLabel(top, text=ui_s("SUBJECT SUMMARY"),
-                         font=ctk.CTkFont(size=14, weight="bold"),
+                         font=FONT_SEC,
                          text_color=("#881337", "#FBCFE8")).pack(anchor="w", pady=(0, 6))
             row = ctk.CTkFrame(top, fg_color="transparent")
             row.pack(fill="x")
@@ -2759,29 +2855,48 @@ def build_gui():
             for i, (lab, val) in enumerate(meta):
                 r, c = divmod(i, 2)
                 ctk.CTkLabel(grid, text=lab + ":", anchor="w",
-                             font=ctk.CTkFont(size=13, weight="bold"),
+                             font=FONT_UI_B,
                              text_color=("#881337", "#F9A8D4")).grid(row=r, column=2 * c, sticky="w", padx=(0, 4), pady=4)
                 ctk.CTkLabel(grid, text=str(val), anchor="w",
-                             font=ctk.CTkFont(size=13)).grid(row=r, column=2 * c + 1, sticky="w", padx=(0, 10), pady=4)
+                             font=("Segoe UI", 14)).grid(row=r, column=2 * c + 1, sticky="w", padx=(0, 10), pady=4)
             # full-width, non-editable, word-wrapped, auto-translated Short Bio
             ctk.CTkLabel(self.summary_inner, text=ui_s("Short Bio"), anchor="w",
-                         font=ctk.CTkFont(size=13, weight="bold"),
+                         font=FONT_UI_B,
                          text_color=("#881337", "#FBCFE8")).pack(anchor="w", pady=(8, 2))
             bio = ctk.CTkTextbox(self.summary_inner, wrap="word", activate_scrollbars=False,
                                  fg_color="transparent", border_width=0, height=20,
-                                 font=ctk.CTkFont(size=13))
-            bio._mpt_font_size = 13
+                                 font=FONT_BODY, spacing1=4, spacing3=8)
+            bio._mpt_keep_font = True
+            bio._mpt_font_size = 14
             bio.pack(fill="x", pady=(0, 4))
             bio.configure(state="disabled")
             self._sum_tbs.append(bio)
             self._narr_set(bio, j.get("bio") or "", "journalists", self.jid, "bio")
+            # burgundy Edit button at the bottom-right of the read-only summary card
+            make_primary_btn(self.summary_inner, ui_s("Edit"), PRIMARY_CRIMSON, PRIMARY_CRIMSON_HOVER,
+                             height=34, corner_radius=18,
+                             command=self.open_profile_dialog).pack(anchor="e", pady=(6, 0))
 
-        # ----- left column: subject dossier & identification -----
-        def _build_upper(self, parent):
-            left = self._card(parent)
-            left.pack(fill="x", pady=(0, 10))
-            ctk.CTkLabel(left, text=ui_s("EDIT SUBJECT PROFILE"), wraplength=290, anchor="w",
-                         font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
+        def open_profile_dialog(self):
+            """Open the centered Edit Profile modal (all profile datapoints)."""
+            if getattr(self, "_profile_dialog", None) is not None and self._profile_dialog.winfo_exists():
+                self._profile_dialog.lift()
+                self._profile_dialog.focus_force()
+                return self._profile_dialog
+            dlg = ProfileEditDialog(self)
+            self._profile_dialog = dlg
+            return dlg
+
+        # ----- profile edit fields (live inside the ProfileEditDialog modal) -----
+        def _build_profile_fields(self, parent):
+            cols = ctk.CTkFrame(parent, fg_color="transparent")
+            cols.pack(fill="x", padx=6, pady=6)
+            cols.grid_columnconfigure(0, weight=0, minsize=200)
+            cols.grid_columnconfigure(1, weight=1)
+            # LEFT COLUMN (~200px): portrait + CPJ/CARTA documentation, full column width
+            left = ctk.CTkFrame(cols, fg_color="transparent", width=200)
+            left.grid(row=0, column=0, sticky="ns", padx=(0, 16))
+            left.grid_propagate(False)
             self.portrait_box = ctk.CTkFrame(left, width=96, height=114, fg_color=T2("portrait_bg"), corner_radius=8)
             self.portrait_box._mpt_role = "portrait"
             self.portrait_box.pack(padx=12, pady=4)
@@ -2789,53 +2904,65 @@ def build_gui():
             self.photo_lbl = ctk.CTkLabel(self.portrait_box, text="")
             self.photo_lbl.place(relx=0.5, rely=0.5, anchor="center")
             self._ph_img = make_placeholder_portrait()
-            make_secondary_btn(left, ui_s("Upload / Change Photo..."), height=28,
-                               command=self.upload_photo).pack(padx=12, pady=6)
+            make_secondary_btn(left, ui_s("Upload / Change Photo..."), height=34,
+                               command=self.upload_photo).pack(fill="x", padx=12, pady=6)
             self.pf = {}
-            # compact documentation box
             for label, key, kind, values in [
                     (ui_s("Documented by CPJ"), "cpj_documented", "combo", ["No", "Yes", "In Progress"]),
                     (ui_s("CARTA entry"), "carta_entry", "combo", ["No", "Yes"]),
                     (ui_s("CARTA ID"), "carta_id", "entry", "")]:
-                ctk.CTkLabel(left, text=label, anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
+                ctk.CTkLabel(left, text=label, anchor="w",
+                             font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(8, 2))
                 if kind == "combo":
-                    w = ctk.CTkComboBox(left, values=[s_tr(v) for v in values], width=200)
+                    w = ctk.CTkComboBox(left, values=[s_tr(v) for v in values], height=34, corner_radius=8,
+                                        font=ctk.CTkFont(size=13))
                     cset(w, self.j.get(key) or values[0])
                 else:
-                    w = ctk.CTkEntry(left, width=200)
+                    w = ctk.CTkEntry(left, height=34, corner_radius=8, font=ctk.CTkFont(size=13))
                     w.insert(0, self.j.get(key) or "")
-                w.pack(anchor="w", padx=12, pady=(0, 4))
+                w.pack(fill="x", padx=12, pady=(0, 4))
                 self.pf[key] = w
-            # clean single-column stack of all profile inputs
-            ctk.CTkLabel(left, text=ui_s("Journalist Profile"),
-                         font=ctk.CTkFont(size=12, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
+            # RIGHT COLUMN (expand=True): clean full-width two-column form grid
+            right = ctk.CTkFrame(cols, fg_color="transparent")
+            right.grid(row=0, column=1, sticky="nsew")
+            right.grid_columnconfigure(0, weight=1)
+            right.grid_columnconfigure(1, weight=1)
             specs = [(ui_s("Name"), "name", "entry", ""), (ui_s("Age / Birth Year"), "age", "entry", ""),
                      (ui_s("City"), "city", "entry", ""), (ui_s("State"), "state", "combo", STATES),
                      (ui_s("Outlet"), "outlet", "entry", ""), (ui_s("Role"), "role_title", "combo", ROLES),
                      (ui_s("Gender"), "gender", "combo", GENDERS),
                      (ui_s("Vulnerable group"), "vulnerable_group", "combo", VULN_GROUPS),
                      (ui_s("Beat"), "beat", "combo", BEATS)]
-            for label, key, kind, values in specs:
-                ctk.CTkLabel(left, text=label, anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
+            for i, (label, key, kind, values) in enumerate(specs):
+                r, c = divmod(i, 2)
+                lrow, wrow = r * 2, r * 2 + 1
+                padx = (0, 12) if c == 1 else (0, 0)
+                ctk.CTkLabel(right, text=label, anchor="w",
+                             font=ctk.CTkFont(size=13, weight="bold")).grid(row=lrow, column=c, sticky="w",
+                                                                            padx=padx, pady=(8, 2))
                 if kind == "combo":
-                    w = ctk.CTkComboBox(left, values=[s_tr(v) for v in values], width=200)
+                    w = ctk.CTkComboBox(right, values=[s_tr(v) for v in values], height=34, corner_radius=8,
+                                        font=ctk.CTkFont(size=13))
                     cset(w, self.j.get(key) or (values[0] if values else ""))
                 else:
-                    w = ctk.CTkEntry(left, width=200)
+                    w = ctk.CTkEntry(right, height=34, corner_radius=8, font=ctk.CTkFont(size=13))
                     w.insert(0, self.j.get(key) or "")
-                w.pack(anchor="w", padx=12, pady=(0, 4))
+                w.grid(row=wrow, column=c, sticky="ew", padx=padx, pady=(0, 4))
                 self.pf[key] = w
-            ctk.CTkLabel(left, text=ui_s("Short Bio"), anchor="w").pack(anchor="w", padx=12, pady=(6, 0))
-            self.pf["bio"] = ctk.CTkTextbox(left, height=80, wrap="word")
-            self.pf["bio"].pack(fill="x", padx=12, pady=(0, 4))
+            # full-width Short Bio spanning both form columns
+            ctk.CTkLabel(right, text=ui_s("Short Bio"), anchor="w",
+                         font=ctk.CTkFont(size=13, weight="bold")).grid(row=10, column=0, columnspan=2,
+                                                                        sticky="w", pady=(10, 2))
+            self.pf["bio"] = ctk.CTkTextbox(right, height=130, wrap="word", font=ctk.CTkFont(size=13))
+            self.pf["bio"].grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 4))
             # the bio textbox ALWAYS holds the original text (edit field);
             # a translated read-only preview with a badge is shown beneath it
             self.pf["bio"].insert("1.0", self.j.get("bio") or "")
-            self.bio_preview = ctk.CTkLabel(left, text="", anchor="w", justify="left",
-                                            wraplength=280, text_color=T2("ink_soft"),
+            self.bio_preview = ctk.CTkLabel(right, text="", anchor="w", justify="left",
+                                            wraplength=440, text_color=T2("ink_soft"),
                                             font=ctk.CTkFont(size=12, slant="italic"))
             self.bio_preview._mpt_role = "soft"
-            self.bio_preview.pack(anchor="w", padx=12, pady=(0, 10))
+            self.bio_preview.grid(row=12, column=0, columnspan=2, sticky="ew", pady=(0, 10))
             self._refresh_bio_preview()
 
         def load_photo(self):
@@ -2903,7 +3030,7 @@ def build_gui():
                     tb.update_idletasks()
                 wpx = max(60, tb.winfo_width() - 20)
                 fsize = getattr(tb, "_mpt_font_size", 10)
-                f = tkfont.Font(family="Segoe UI", size=fsize)
+                f = tkfont.Font(family=getattr(tb, "_mpt_font_family", "Segoe UI"), size=fsize)
                 lines = 0
                 for para in (text or "").split("\n"):
                     lines += max(1, -(-f.measure(para) // wpx))   # ceil wrap estimate
@@ -2968,6 +3095,9 @@ def build_gui():
         def _refresh_bio_preview(self):
             """Read-only translated preview of the Short Bio (the textbox itself
             always keeps the original text for editing)."""
+            bp = getattr(self, "bio_preview", None)
+            if bp is None or not bp.winfo_exists():
+                return
             raw = self.j.get("bio") or ""
             if not raw.strip() or detect_lang(raw) == LANG_MODE[0]:
                 self.bio_preview.configure(text="")
@@ -2978,6 +3108,9 @@ def build_gui():
             """Live EN|ES switch for an open dossier: static labels + combos in
             place, structured values re-rendered, narrative fields translated."""
             translate_tree(self)
+            pd = getattr(self, "_profile_dialog", None)
+            if pd is not None and pd.winfo_exists():
+                translate_tree(pd)
             try:
                 self.case_tag.configure(text=ui_s("CASE FILE") + " · " + (self.jid or "").upper())
             except Exception:
@@ -2995,7 +3128,7 @@ def build_gui():
             card = self._card(parent)
             card.pack(fill="x", pady=(0, 10))
             ctk.CTkLabel(card, text=ui_s("INCIDENT LOG (MOST RECENT FIRST)"),
-                         font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
+                         font=FONT_SEC).pack(anchor="w", padx=12, pady=(10, 6))
             self.tl_inner = ctk.CTkFrame(card, fg_color="transparent")
             self.tl_inner.pack(fill="x", padx=12, pady=(0, 10))
             self.tl_inner.bind("<Configure>", self._schedule_tl_resize)
@@ -3082,11 +3215,11 @@ def build_gui():
                 hrow = ctk.CTkFrame(body, fg_color="transparent")
                 hrow.pack(fill="x")
                 ctk.CTkLabel(hrow, text=r["date"],
-                             font=ctk.CTkFont(size=11, weight="bold")).pack(side="left")
-                badge = ctk.CTkFrame(hrow, fg_color=bbg, corner_radius=999)
+                             font=FONT_H3).pack(side="left")
+                badge = ctk.CTkFrame(hrow, fg_color=bbg, corner_radius=999, height=26)
                 ctk.CTkLabel(badge, text=s_tr(r["type"]),
                              text_color=bfg,
-                             font=ctk.CTkFont(size=9, weight="bold")).pack(padx=8, pady=1)
+                             font=FONT_SM_B).pack(padx=8, pady=2)
                 badge.pack(side="left", padx=8)
                 meta = (f"{r['municipality'] or '—'}, {r['state']}  ·  {ui_s('Perpetrator:')} {s_tr(r['perpetrator'] or '—')}"
                         + f"  ·  {ui_s('Status')}: {s_tr(r['status'])}  ·  {ui_s('CPJ:')} {s_tr(r['cpj_documented'] or 'Pending')}"
@@ -3095,20 +3228,26 @@ def build_gui():
                         + (f"  ·  {ui_s('Gender:')} {s_tr(r.get('gender'))}" if (r.get('gender') or 'Unspecified') != 'Unspecified' else "")
                         + (f"  ·  {ui_s('GBV:')} {s_tr(r.get('gender_violence'))}" if (r.get('gender_violence') or 'No') != 'No' else "")
                         + (f"  ·  {ui_s('Group:')} {s_tr(r.get('vulnerable_group'))}" if (r.get('vulnerable_group') or 'None / Unspecified') != 'None / Unspecified' else ""))
-                ctk.CTkLabel(body, text=meta, anchor="w", wraplength=wrap).pack(anchor="w", pady=(2, 0))
+                ctk.CTkLabel(body, text=meta, anchor="w", wraplength=wrap, font=FONT_UI).pack(anchor="w", pady=(2, 0))
                 if r["perpetratorDetail"]:
                     # borderless read-only wrapping textbox - auto-height, zero clipping
                     pd = ctk.CTkTextbox(body, wrap="word", activate_scrollbars=False,
                                         fg_color="transparent", border_width=0, height=20,
-                                        font=ctk.CTkFont(size=10, slant="italic"),
-                                        text_color=T2("ink_soft"))
+                                        font=("Georgia", 13, "italic"),
+                                        text_color=T2("ink_soft"), spacing1=4, spacing3=8)
+                    pd._mpt_keep_font = True
+                    pd._mpt_font_size = 13
+                    pd._mpt_font_family = "Georgia"
                     pd.pack(fill="x", pady=(2, 0))
                     pd.configure(state="disabled")
                     self._tl_tbs.append(pd)
                     self._narr_set(pd, r["perpetratorDetail"], "incidents", r["id"], "perp_details")
                 if r["notes"]:
                     nl = ctk.CTkTextbox(body, wrap="word", activate_scrollbars=False,
-                                        fg_color="transparent", border_width=0, height=20)
+                                        fg_color="transparent", border_width=0, height=20,
+                                        font=FONT_BODY, spacing1=4, spacing3=8)
+                    nl._mpt_keep_font = True
+                    nl._mpt_font_size = 14
                     nl.pack(fill="x", pady=(2, 0))
                     nl.configure(state="disabled")
                     self._tl_tbs.append(nl)
@@ -3118,16 +3257,16 @@ def build_gui():
                     srow = ctk.CTkFrame(body, fg_color="transparent")
                     srow.pack(fill="x", pady=(2, 0))
                     ctk.CTkLabel(srow, text=ui_s("Source") + ":", anchor="w",
-                                 font=ctk.CTkFont(size=9, weight="bold")).pack(side="left", padx=(0, 4))
+                                 font=FONT_UI_B).pack(side="left", padx=(0, 4))
                     from urllib.parse import urlparse as _up
                     domain = (_up(r["source"]).netloc or r["source"])
                     l = tk.Label(srow, text=domain, fg=cur(("#0A66C2", "#70B5F9")), bg=cur(T2("sub")),
-                                 cursor="hand2", anchor="w", font=("Segoe UI", 9, "underline"))
+                                 cursor="hand2", anchor="w", font=("Segoe UI", 13, "underline"))
                     l.pack(side="left")
                     l.bind("<Button-1>", lambda e, u=r["source"]: _open_web(u))
                     # underline hover state
                     def _hov(e, on):
-                        l.configure(font=("Segoe UI", 9, "underline" if on else "normal"))
+                        l.configure(font=("Segoe UI", 13, "bold underline" if on else "underline"))
                     l.bind("<Enter>", lambda e: _hov(e, True))
                     l.bind("<Leave>", lambda e: _hov(e, False))
             # re-apply correct wraplength / textbox heights once the window has its real width
@@ -3138,7 +3277,7 @@ def build_gui():
             card = self._card(parent)
             card.pack(fill="x", pady=(0, 10))
             ctk.CTkLabel(card, text=ui_s("EVIDENCE / LINKED ARTICLES"),
-                         font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=12, pady=(10, 6))
+                         font=FONT_SEC).pack(anchor="w", padx=12, pady=(10, 6))
             row = ctk.CTkFrame(card, fg_color="transparent")
             row.pack(fill="x", padx=12, pady=(0, 6))
             self.article_url = ctk.CTkEntry(row, placeholder_text=ui_s("Paste news article URL..."), width=520)
@@ -3161,19 +3300,19 @@ def build_gui():
                 row._mpt_role = "sub"
                 row.pack(fill="x", pady=3)
                 tag = ctk.CTkLabel(row, text=f"[{a['outlet_name'] or '—'}]", anchor="w",
-                                   font=ctk.CTkFont(size=10, weight="bold"), text_color=T2("ink_soft"))
+                                   font=FONT_SM_B, text_color=T2("ink_soft"))
                 tag._mpt_role = "soft"
                 tag.pack(side="left", padx=(8, 4), pady=6)
                 link = tk.Label(row, text=a["article_title"] or a["url"],
                                 fg=cur(("#0A66C2", "#70B5F9")), bg=cur(T2("sub")),
-                                cursor="hand2", anchor="w", font=("Segoe UI", 10, "underline"),
+                                cursor="hand2", anchor="w", font=("Segoe UI", 13, "underline"),
                                 wraplength=600, justify="left")
                 link.pack(side="left", fill="x", expand=True, pady=6)
                 link.bind("<Button-1>", lambda e, u=a["url"]: _open_web(u))
                 self._narr_set(link, a["article_title"] or "", "journalist_articles", a["id"], "title")
-                make_secondary_btn(row, ui_s("Edit"), width=56, height=26,
+                make_secondary_btn(row, ui_s("Edit"), width=64, height=30,
                                    command=lambda aid=a["id"]: self.edit_article(aid)).pack(side="right", padx=4, pady=4)
-                make_secondary_btn(row, ui_s("Delete"), width=60, height=26,
+                make_secondary_btn(row, ui_s("Delete"), width=72, height=30,
                                    command=lambda aid=a["id"]: self.delete_article(aid)).pack(side="right", padx=(4, 8), pady=4)
 
         def add_article_clicked(self):
@@ -3278,8 +3417,10 @@ def build_gui():
             banner._mpt_role = "card"
             banner.pack(side="top", fill="x")
             banner.pack_propagate(False)
-            ctk.CTkLabel(banner, text="About / Credits", text_color=T2("ink"), anchor="w",
-                         font=ctk.CTkFont(size=15, weight="bold")).pack(anchor="w", padx=16, pady=(16, 0))
+            _at = ctk.CTkLabel(banner, text="About / Credits", text_color=T2("ink"), anchor="w",
+                               font=FONT_H2)
+            _at._mpt_keep_font = True
+            _at.pack(anchor="w", padx=16, pady=(16, 0))
 
             body = ctk.CTkScrollableFrame(self, fg_color=T2("page"))
             body._mpt_role = "pagebg"
@@ -3291,12 +3432,14 @@ def build_gui():
 
             def section(title, lines):
                 t = ctk.CTkLabel(card, text=title, text_color=T2("ink"), anchor="w",
-                                 font=ctk.CTkFont(size=12, weight="bold"))
+                                 font=FONT_UI_B)
                 t._mpt_role = "ink"
+                t._mpt_keep_font = True
                 t.pack(anchor="w", padx=14, pady=(12, 4))
                 for ln in lines:
                     l = ctk.CTkLabel(card, text=ln, text_color=T2("ink_soft"), anchor="w",
-                                     justify="left", wraplength=470, font=ctk.CTkFont(size=11))
+                                     justify="left", wraplength=470, font=FONT_UI)
+                    l._mpt_keep_font = True
                     l._mpt_role = "soft"
                     l.pack(anchor="w", padx=14, pady=(0, 2))
 
@@ -3323,6 +3466,67 @@ def build_gui():
             self.configure(fg_color=T2("page"))
             apply_theme_to(self)
 
+    class IncidentFormDialog(ctk.CTkToplevel):
+        """Centered modal holding the full incident form (two-column, scrollable).
+        Used for both Add Incident and Edit Incident; reuses App's form widgets and
+        save logic 1:1 (self.f / on_save / load_into_form / reset_form)."""
+
+        def __init__(self, app, rec=None):
+            super().__init__(app)
+            self.app = app
+            adding = rec is None
+            self.configure(fg_color=T2("page"))
+            apply_icon(self)
+            self.title(ui_s("Add Incident") if adding else ui_s("Edit Incident"))
+            self.geometry("920x700")
+            self.minsize(780, 560)
+            card = ctk.CTkFrame(self, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
+            card._mpt_role = "card"
+            card.pack(fill="both", expand=True, padx=12, pady=12)
+            app.form_title = ctk.CTkLabel(card, text=self.title(), anchor="w",
+                                          font=FONT_H2)
+            app.form_title._mpt_role = "ink"
+            app.form_title._mpt_keep_font = True
+            app.form_title.pack(anchor="w", padx=14, pady=(12, 8))
+            form = ctk.CTkScrollableFrame(card, fg_color=T2("card"))
+            form._mpt_role = "card"
+            form.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+            theme_scroll(form, T2("card"))
+            _bind_clamped_wheel(form)
+            app._scrolls.append((form, "card"))
+            app.form = form
+            app._build_incident_form(form)
+            btnrow = ctk.CTkFrame(card, fg_color="transparent")
+            btnrow.pack(fill="x", padx=10, pady=10)
+            app.save_btn = make_primary_btn(btnrow, ui_s("Save incident"), PRIMARY_CRIMSON,
+                                            PRIMARY_CRIMSON_HOVER, command=app.on_save, corner_radius=18)
+            app.save_btn.pack(side="left")
+            app.cancel_btn = make_secondary_btn(btnrow, ui_s("Cancel"), height=34, command=self.close)
+            app.cancel_btn.pack(side="left", padx=8)
+            if adding:
+                app.reset_form()
+            else:
+                app.load_into_form(rec)
+            scale_ctk_fonts(self, base_px=13, small_px=12, small=app.small)
+            try:
+                self.grab_set()
+            except Exception:
+                pass
+            self.protocol("WM_DELETE_WINDOW", self.close)
+            self.after(150, lambda: (self.lift(), self.focus_force()))
+
+        def close(self):
+            app = self.app
+            app._form_dialog = None
+            app.editing_id = None
+            app.selected_journalist_id = None
+            app._ac_hide()
+            try:
+                self.destroy()
+            except Exception:
+                pass
+
     class App(ctk.CTk):
         GROUP_BY = [("State", "state"), ("Attack type", "type"), ("Year", "year"),
                     ("Perpetrator", "perpetrator"), ("Verification status", "status"),
@@ -3330,6 +3534,10 @@ def build_gui():
 
         def __init__(self):
             super().__init__()
+            # stay hidden while the whole UI + initial data render: the user goes
+            # straight from the native splash to the fully painted window, with
+            # zero blank white flash (deiconify happens at the end of __init__)
+            self.withdraw()
             self.configure(fg_color=PAGE_BG)
             apply_icon(self)
             self.title("Mexico Press Attacks Tracker")
@@ -3351,27 +3559,36 @@ def build_gui():
             self._chart_png_cache = {} # Agg PNG snapshot per chart name
             self._search_after = None
             self._jsearch_after = None
+            self._narr_queued = set()   # in-flight async narrative translations (feed cards)
             self._scrolls = []   # (CTkScrollableFrame, theme-key) recolored on theme toggle
+            self._form_dialog = None   # open IncidentFormDialog, if any
             self._build_header()
-            self._build_stats()
             self._build_footer()
             self.tabs = PillTabs(self, bar_parent=self.nav_slot, body_parent=self, bare=True)
             # 3 nav buttons in an auto-sized transparent container inside the 56px top bar
             self.tab_records = self.tabs.add("Records")
             self.tab_overview = self.tabs.add("Overview")
             self.tab_journalists = self.tabs.add("Journalists")
+            self._build_stats()   # metrics strip on Records top; dossier card on Journalists right
             self._build_records_tab()
             self._build_overview_tab()
             self._build_journalists_tab()
             self.tabs.command = self._on_main_tab   # lazy-build charts on first Overview visit
-            scale_ctk_fonts(self, base_px=12, small_px=11, small=self.small)
-            self.banner_title.configure(font=ctk.CTkFont(size=16, weight="bold"))
+            scale_ctk_fonts(self, base_px=13, small_px=12, small=self.small)
+            self.banner_title.configure(font=FONT_H1)
             for num in self.stat_nums.values():
-                num.configure(font=ctk.CTkFont(size=16, weight="bold"))
-            self.form_title.configure(font=ctk.CTkFont(size=12, weight="bold"))
+                num.configure(font=FONT_NUM)
+            if getattr(self, "form_title", None) is not None and self.form_title.winfo_exists():
+                self.form_title.configure(font=FONT_H2)
             _splash_text("Rendering interface...")
             self.refresh()
             self.relang_ui()   # apply the persisted EN|ES language to all labels/combos
+            # full UI + initial records are built: paint once, then close the
+            # native splash and reveal the finished window on the same tick
+            self.update_idletasks()
+            _splash_close()
+            self.deiconify()
+            self.lift()
             # open maximized by default
             try:
                 self.state("zoomed")
@@ -3523,16 +3740,18 @@ def build_gui():
             except Exception:
                 pass
             self.banner_title = ctk.CTkLabel(bar, text="Mexico Press Attacks Tracker", text_color=T2("ink"),
-                                             anchor="w", font=ctk.CTkFont(size=14, weight="bold"))
+                                             anchor="w", font=FONT_H1)
             self.banner_title._mpt_role = "ink"
-            self.banner_title.pack(side="left", padx=(0, 10))
+            self.banner_title._mpt_keep_font = True
+            self.banner_title.pack(side="left", padx=(0, 8))
             # center-left: main tab nav buttons live here (PillTabs.bar is re-packed in __init__)
             self.nav_slot = ctk.CTkFrame(bar, fg_color="transparent")
-            self.nav_slot.pack(side="left", padx=(8, 4))
+            self.nav_slot.pack(side="left", padx=(6, 4))
             # pill-shaped global search bar
-            self.q = ctk.CTkEntry(bar, placeholder_text=ui_s("Search..."), width=220, height=30,
-                                 corner_radius=18, border_width=1, border_color=T2("border"))
-            self.q.pack(side="left", padx=(10, 6))
+            self.q = ctk.CTkEntry(bar, placeholder_text=ui_s("Search..."), width=200, height=34,
+                                 corner_radius=17, border_width=1, border_color=T2("border"),
+                                 font=FONT_UI)
+            self.q.pack(side="left", padx=(8, 6))
             self.q.bind("<KeyRelease>", lambda _e: self._debounce(120, "search", self.refresh_table))
             self.small += [self.q]
             # right: EN|ES pills, dark/light switch, flag chip
@@ -3557,76 +3776,53 @@ def build_gui():
             if THEME_MODE[0] == "dark":
                 self.theme_switch.select()
             self.theme_switch.pack(side="right", padx=(0, 12))
-            langbar = ctk.CTkFrame(bar, fg_color="transparent")
+            # explicit bg_color = nav-bar surface so the EN/ES pills leave no corner ears
+            langbar = ctk.CTkFrame(bar, fg_color="transparent", bg_color=T2("card"),
+                                   width=96, height=34)
             langbar.pack(side="right", padx=(0, 8))
+            langbar.pack_propagate(False)
             self.lang_btns = {}
             for code in ("en", "es"):
-                b = ctk.CTkButton(langbar, text=code.upper(), width=36, height=26, border_width=0,
-                                  corner_radius=18, command=lambda c=code: self.set_lang(c))
+                b = ctk.CTkButton(langbar, text=code.upper(), width=42, height=30, border_width=0,
+                                  corner_radius=15, bg_color=T2("card"), font=FONT_SM_B,
+                                  command=lambda c=code: self.set_lang(c))
                 b.pack(side="left", padx=1)
                 self.lang_btns[code] = b
             self._style_lang_btns()
 
-        # ----- right-rail cards: dashboard metrics + quick dossiers -----
-        # (self.rail is re-parented into the Records tab's right column)
+        # ----- metrics strip (top of Records) + quick dossiers (right of Journalists) -----
         def _build_stats(self):
-            self.rail = ctk.CTkFrame(self, fg_color="transparent")
-            card = ctk.CTkFrame(self.rail, fg_color=T2("card"), corner_radius=10,
-                                border_width=1, border_color=T2("border"))
-            card._mpt_role = "card"
-            card.pack(fill="x", pady=(0, 10))
-            ctk.CTkFrame(card, fg_color=T2("pill"), height=3, corner_radius=0).pack(fill="x")
-            ctk.CTkLabel(card, text=ui_s("Dashboard Metrics"), text_color=T2("ink"),
-                         font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=14, pady=(10, 6))
+            # compact horizontal metrics strip at the top of the Records tab, so the
+            # Card Feed / Table View can span the full width to the right edge
+            strip = self.metrics_strip = ctk.CTkFrame(self.tab_records, fg_color=T2("card"),
+                                                      corner_radius=10, border_width=1,
+                                                      border_color=T2("border"), height=58)
+            strip._mpt_role = "card"
+            strip.pack(side="top", fill="x", pady=(0, 8))
+            strip.pack_propagate(False)   # collapse CTk's default 200px frame height
+            ctk.CTkFrame(strip, fg_color=T2("pill"), height=3, corner_radius=0).pack(fill="x")
             self.stat_nums = {}
-            for key, caption in [("total", ui_s("Total incidents")), ("killings", ui_s("Killings")),
-                                 ("disappearances", ui_s("Disappearances")), ("recent12", ui_s("Last 12 months")),
-                                 ("confirmed", ui_s("Confirmed"))]:
-                r = ctk.CTkFrame(card, fg_color="transparent")
-                r.pack(fill="x", padx=14, pady=3)
-                ctk.CTkLabel(r, text=caption, text_color=T2("muted"), anchor="w",
-                             font=ctk.CTkFont(size=11)).pack(side="left")
-                num = ctk.CTkLabel(r, text="0", text_color=T2("ink"),
-                                   font=ctk.CTkFont(size=12, weight="bold"))
+            for i, (key, caption) in enumerate([("total", ui_s("Total incidents")), ("killings", ui_s("Killings")),
+                                                ("disappearances", ui_s("Disappearances")),
+                                                ("recent12", ui_s("Last 12 months")),
+                                                ("confirmed", ui_s("Confirmed"))]):
+                if i:   # hairline vertical divider between KPI cells
+                    ctk.CTkFrame(strip, fg_color=T2("border"), width=1).pack(side="left", fill="y",
+                                                                            padx=(2, 0), pady=8)
+                cell = ctk.CTkFrame(strip, fg_color="transparent", height=46)
+                cell.pack(side="left", fill="both", expand=True, padx=12, pady=(6, 6))
+                cell.pack_propagate(False)
+                # stacked: bold number directly ABOVE its own label, both flush-left,
+                # so each count is unambiguously grouped with its metric
+                num = ctk.CTkLabel(cell, text="0", text_color=T2("ink"),
+                                   font=FONT_NUM, anchor="w")
                 num._mpt_role = "ink"
-                num.pack(side="right")
+                num.pack(anchor="w")
+                cap = ctk.CTkLabel(cell, text=caption, text_color=T2("muted"),
+                                   font=FONT_SM, anchor="w")
+                cap._mpt_role = "muted"
+                cap.pack(anchor="w")
                 self.stat_nums[key] = num
-            # Quick Dossiers: recently touched journalist profiles, one click to open
-            qcard = ctk.CTkFrame(self.rail, fg_color=T2("card"), corner_radius=10,
-                                 border_width=1, border_color=T2("border"))
-            qcard._mpt_role = "card"
-            qcard.pack(fill="both", expand=True)
-            ctk.CTkLabel(qcard, text=ui_s("Quick Dossiers"), text_color=T2("ink"),
-                         font=ctk.CTkFont(size=13, weight="bold")).pack(anchor="w", padx=14, pady=(10, 6))
-            self.dossier_list = ctk.CTkScrollableFrame(qcard, fg_color=T2("card"))
-            theme_scroll(self.dossier_list, T2("card"))
-            self._scrolls.append((self.dossier_list, "card"))
-            self.dossier_list.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-            _bind_clamped_wheel(self.dossier_list)
-
-        def refresh_dossiers(self):
-            """Quick Dossiers rail: most recently added/updated journalist profiles."""
-            dl = getattr(self, "dossier_list", None)
-            if dl is None:
-                return
-            for w in dl.winfo_children():
-                w.destroy()
-            js = self.con.execute(
-                "SELECT * FROM journalists ORDER BY rowid DESC LIMIT 8").fetchall()
-            if not js:
-                ctk.CTkLabel(dl, text=ui_s("No journalist profiles yet."), text_color=T2("muted"),
-                             anchor="w").pack(anchor="w", padx=6, pady=4)
-                return
-            for j in js:
-                cnt = self.con.execute(
-                    "SELECT COUNT(*) c FROM incidents WHERE journalist_id=? "
-                    "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?)",
-                    (j["id"], j["name"] or "")).fetchone()["c"]
-                b = ctk.CTkButton(dl, text="%s — %s (%d)" % (j["name"] or "—", j["outlet"] or "—", cnt),
-                                  anchor="w", fg_color="transparent", hover_color=T2("sub"),
-                                  text_color=T2("ink"), height=28,
-                                  command=lambda jid=j["id"]: self.open_case_file_by_id(jid))
-                b.pack(fill="x", padx=2, pady=1)
 
         # ----- footer attribution + About / Credits -----
         def _build_footer(self):
@@ -3661,57 +3857,80 @@ def build_gui():
                 return None
 
         # ----- records tab -----
-        def _build_records_tab(self):
-            tab = self.tab_records
-            tab.grid_columnconfigure(0, weight=0, minsize=310)   # left rail: incident form
-            tab.grid_columnconfigure(1, weight=1)                # center: feed / table
-            tab.grid_columnconfigure(2, weight=0, minsize=250)   # right rail: metrics + dossiers
-            tab.grid_rowconfigure(0, weight=1)
-            # right rail (built by _build_stats) lives in the Records tab
-            self.rail.grid(in_=tab, row=0, column=2, sticky="ns", padx=(10, 0), pady=0)
-
-            # form (left) - elevated card with a subtle top accent banner
-            form_outer = ctk.CTkFrame(tab, width=310, fg_color=T2("card"), corner_radius=10,
-                                      border_width=1, border_color=T2("border"))
-            form_outer._mpt_role = "card"
-            form_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 10), pady=0)
-            form_outer.grid_propagate(False)
-            ctk.CTkFrame(form_outer, fg_color=T2("pill"), height=3, corner_radius=0).pack(fill="x")
-            self.form_title = ctk.CTkLabel(form_outer, text=ui_s("Add an incident"),
-                                           font=ctk.CTkFont(size=15, weight="bold"))
-            self.form_title._mpt_role = "ink"
-            self.form_title.pack(anchor="w", padx=14, pady=(12, 8))
-            form = ctk.CTkScrollableFrame(form_outer, fg_color=T2("card"))
-            form._mpt_role = "card"
-            form.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-            _bind_clamped_wheel(form)   # no overscroll past the form's top/bottom
-            theme_scroll(form, T2("card"))
-            self._scrolls.append((form, "card"))
-            self.form = form
-
+        def _build_incident_form(self, form):
+            """Build the complete incident form inside `form` as a spacious two-column
+            grid. Called by IncidentFormDialog (the Add / Edit modal) - there is no
+            permanent form sidebar anymore."""
+            form.grid_columnconfigure(1, weight=1)
+            form.grid_columnconfigure(3, weight=1)
             self.f_labels = {}
+            self.f_rows = {}
 
-            def field(key, label, widget):
+            def field(key, label, widget, row, lc, wc):
                 l = ctk.CTkLabel(form, text=label, text_color=T2("muted"), anchor="w", wraplength=230,
                                  font=ctk.CTkFont(size=11, weight="bold"))
                 l._mpt_role = "muted"
-                l.pack(anchor="w", padx=6, pady=(8, 2))
-                widget.pack(fill="x", padx=6, pady=(0, 2))
+                l.grid(row=row, column=lc, sticky="w", padx=6, pady=(8, 2))
+                widget.grid(row=row, column=wc, sticky="ew", padx=6, pady=(0, 2))
                 self.f[key] = widget
                 self.f_labels[key] = l
+                self.f_rows[key] = (row, lc, wc)
 
             e = lambda ph="": ctk.CTkEntry(form, placeholder_text=ui_s(ph), corner_radius=8)
-            field("date", ui_s("Date (YYYY-MM-DD) *"), e("2024-05-01"))
-            cbo_state = ctk.CTkComboBox(form, values=[s_tr(s) for s in STATES])
+            left_fields = []
+            left_fields.append(("date", ui_s("Date (YYYY-MM-DD) *"), e("2024-05-01")))
+            cbo_state = ctk.CTkComboBox(form, values=[s_tr(s) for s in STATES], corner_radius=8)
             cbo_state.set("")
-            field("state", ui_s("State *"), cbo_state)
-            field("municipality", ui_s("Municipality / city"), e("e.g. Veracruz, Tijuana, Chilpancingo"))
+            left_fields.append(("state", ui_s("State *"), cbo_state))
+            left_fields.append(("municipality", ui_s("Municipality / city"), e("e.g. Veracruz, Tijuana, Chilpancingo")))
             # target type drives the conditional fields below
-            cbo_target = ctk.CTkComboBox(form, values=[s_tr(t) for t in TARGET_TYPES],
+            cbo_target = ctk.CTkComboBox(form, values=[s_tr(t) for t in TARGET_TYPES], corner_radius=8,
                                          command=lambda _v: self._update_target_fields())
             cset(cbo_target, "Journalist")
-            field("target_type", ui_s("Target type *"), cbo_target)
-            field("victim", ui_s("Journalist / media worker *"), e("Full name"))
+            left_fields.append(("target_type", ui_s("Target type *"), cbo_target))
+            left_fields.append(("victim", ui_s("Journalist / media worker *"), e("Full name")))
+            left_fields.append(("outlet", ui_s("Media outlet"), e("e.g. Diario de Veracruz, freelance")))
+            left_fields.append(("role", ui_s("Role"), e("e.g. reporter, photographer, editor, fixer")))
+            right_fields = []
+            cbo_gender = ctk.CTkComboBox(form, values=[s_tr(g) for g in GENDERS], corner_radius=8,
+                                         command=lambda _v: self._update_target_fields())
+            cset(cbo_gender, "Unspecified")
+            right_fields.append(("gender", ui_s("Gender"), cbo_gender))
+            cbo_gbv = ctk.CTkComboBox(form, values=[s_tr(g) for g in GBV_OPTIONS], corner_radius=8)
+            cset(cbo_gbv, "No")
+            right_fields.append(("gender_violence", ui_s("Gender-based violence involved?"), cbo_gbv))
+            cbo_vuln = ctk.CTkComboBox(form, values=[s_tr(v) for v in VULN_GROUPS], corner_radius=8)
+            cset(cbo_vuln, VULN_GROUPS[0])
+            right_fields.append(("vulnerable_group", ui_s("Vulnerable group"), cbo_vuln))
+            cbo_type = ctk.CTkComboBox(form, values=[s_tr(t) for t in ATTACK_TYPES], corner_radius=8)
+            cbo_type.set("")
+            right_fields.append(("type", ui_s("Type of attack *"), cbo_type))
+            cbo_perp = ctk.CTkComboBox(form, values=[s_tr("(none)")] + [s_tr(p) for p in PERPETRATORS], corner_radius=8)
+            cset(cbo_perp, "(none)")
+            right_fields.append(("perpetrator", ui_s("Alleged perpetrator"), cbo_perp))
+            right_fields.append(("perpetratorDetail", ui_s("Perpetrator details"), e("e.g. municipal police, Gulf Cartel, unknown")))
+            cbo_status = ctk.CTkComboBox(form, values=[s_tr(s) for s in STATUSES], corner_radius=8)
+            cset(cbo_status, "Unconfirmed")
+            right_fields.append(("status", ui_s("Verification status"), cbo_status))
+            cbo_cpj = ctk.CTkComboBox(form, values=[s_tr(v) for v in ["Pending", "Yes", "No"]], corner_radius=8)
+            cset(cbo_cpj, "Pending")
+            right_fields.append(("cpj_documented", ui_s("CPJ documented (this incident)"), cbo_cpj))
+            right_fields.append(("carta_id", ui_s("CARTA ID (this incident, optional)"), e("e.g. CARTA-2024-001")))
+            right_fields.append(("source", ui_s("Source (news article URL)"), e("https://...")))
+            for i, (key, label, w) in enumerate(left_fields):
+                field(key, label, w, i, 0, 1)
+            for i, (key, label, w) in enumerate(right_fields):
+                field(key, label, w, i, 2, 3)
+            # Notes spans the full width under both columns
+            nrow = max(len(left_fields), len(right_fields))
+            nl = ctk.CTkLabel(form, text=ui_s("Notes / description"), text_color=T2("muted"), anchor="w",
+                              font=ctk.CTkFont(size=11, weight="bold"))
+            nl._mpt_role = "muted"
+            nl.grid(row=nrow, column=0, columnspan=4, sticky="w", padx=6, pady=(8, 2))
+            self.f["notes"] = ctk.CTkTextbox(form, height=90)
+            self.f["notes"].grid(row=nrow + 1, column=0, columnspan=4, sticky="ew", padx=6, pady=(0, 2))
+            self.f_labels["notes"] = nl
+            self.f_rows["notes"] = (nrow + 1, 0, 0)
             # removable "linked to case file" pill beneath the Name field
             self.selected_journalist_id = None
             self._ac_win = None
@@ -3725,68 +3944,34 @@ def build_gui():
                           fg_color="transparent", hover_color=("#FBCFE8", "#881337"),
                           text_color=("#881337", "#FBCFE8"),
                           command=self._unlink_journalist).pack(side="left", padx=(0, 6), pady=2)
-            self.link_pill.pack(anchor="w", padx=6, pady=(0, 2), after=self.f["victim"])
-            self.link_pill.pack_forget()
+            vr = self.f_rows["victim"][0]
+            self.link_pill.grid(row=vr + 1, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 2))
+            self.link_pill.grid_remove()
             # disambiguated autocomplete on the journalist name entry
             self.f["victim"].bind("<KeyRelease>", self._ac_key)
             self.f["victim"].bind("<Escape>", lambda e: self._ac_hide())
             self.f["victim"].bind("<Down>", lambda e: self._ac_key(e))
-            field("outlet", ui_s("Media outlet"), e("e.g. Diario de Veracruz, freelance"))
-            field("role", ui_s("Role"), e("e.g. reporter, photographer, editor, fixer"))
-            cbo_gender = ctk.CTkComboBox(form, values=[s_tr(g) for g in GENDERS],
-                                         command=lambda _v: self._update_target_fields())
-            cset(cbo_gender, "Unspecified")
-            field("gender", ui_s("Gender"), cbo_gender)
-            cbo_gbv = ctk.CTkComboBox(form, values=[s_tr(g) for g in GBV_OPTIONS])
-            cset(cbo_gbv, "No")
-            field("gender_violence", ui_s("Gender-based violence involved?"), cbo_gbv)
-            cbo_vuln = ctk.CTkComboBox(form, values=[s_tr(v) for v in VULN_GROUPS])
-            cset(cbo_vuln, VULN_GROUPS[0])
-            field("vulnerable_group", ui_s("Vulnerable group"), cbo_vuln)
-            cbo_type = ctk.CTkComboBox(form, values=[s_tr(t) for t in ATTACK_TYPES])
-            cbo_type.set("")
-            field("type", ui_s("Type of attack *"), cbo_type)
-            cbo_perp = ctk.CTkComboBox(form, values=[s_tr("(none)")] + [s_tr(p) for p in PERPETRATORS])
-            cset(cbo_perp, "(none)")
-            field("perpetrator", ui_s("Alleged perpetrator"), cbo_perp)
-            field("perpetratorDetail", ui_s("Perpetrator details"), e("e.g. municipal police, Gulf Cartel, unknown"))
-            cbo_status = ctk.CTkComboBox(form, values=[s_tr(s) for s in STATUSES])
-            cset(cbo_status, "Unconfirmed")
-            field("status", ui_s("Verification status"), cbo_status)
-            cbo_cpj = ctk.CTkComboBox(form, values=[s_tr(v) for v in ["Pending", "Yes", "No"]])
-            cset(cbo_cpj, "Pending")
-            field("cpj_documented", ui_s("CPJ documented (this incident)"), cbo_cpj)
-            field("carta_id", ui_s("CARTA ID (this incident, optional)"), e("e.g. CARTA-2024-001"))
-            field("source", ui_s("Source (news article URL)"), e("https://..."))
-            nl = ctk.CTkLabel(form, text=ui_s("Notes / description"), text_color=T2("muted"), anchor="w",
-                              wraplength=230, font=ctk.CTkFont(size=11, weight="bold"))
-            nl._mpt_role = "muted"
-            nl.pack(anchor="w", padx=6, pady=(8, 2))
-            self.f["notes"] = ctk.CTkTextbox(form, height=90)
-            self.f["notes"].pack(fill="x", padx=6, pady=(0, 2))
             self._update_target_fields()   # set initial conditional visibility
 
-            btnrow = ctk.CTkFrame(form_outer, fg_color="transparent")
-            btnrow.pack(fill="x", padx=10, pady=10)
-            self.save_btn = make_primary_btn(btnrow, ui_s("Save incident"), PRIMARY_CRIMSON,
-                                             PRIMARY_CRIMSON_HOVER, command=self.on_save, corner_radius=18)
-            self.save_btn.pack(side="left")
-            self.cancel_btn = make_secondary_btn(btnrow, ui_s("Cancel edit"), command=self.reset_form)
-            self.cancel_btn.pack(side="left", padx=8)
-            self.cancel_btn.pack_forget()
+        def _build_records_tab(self):
+            tab = self.tab_records
 
-            # center column: view switcher + filters + feed/table + buttons
+            # center column: view switcher + filters + feed/table + buttons (full width)
             right = ctk.CTkFrame(tab, fg_color="transparent")
-            right.grid(row=0, column=1, sticky="nsew")
+            right.pack(side="top", fill="both", expand=True)
 
             # sleek Card Feed | Table View switcher (pill track, no corner notch)
-            vtrack = ctk.CTkFrame(right, fg_color=("#EAE8E3", "#1E2329"), bg_color="transparent",
+            # bg_color = page canvas so the rounded track leaves no corner ears;
+            # each pill's bg_color = track fg so its own corners blend into the track
+            vtrack = ctk.CTkFrame(right, fg_color=("#EAE8E3", "#1E2329"),
+                                  bg_color=("#F4F2EE", "#121518"),
                                   corner_radius=16, border_width=0)
-            vtrack.pack(fill="x", pady=(0, 8))
+            vtrack.pack(anchor="w", pady=(0, 8))   # wraps tightly around the two pills, no empty stretch
             self._view_btns = {}
             for _k, _lbl in (("cards", ui_s("Card Feed")), ("table", ui_s("Table View"))):
-                b = ctk.CTkButton(vtrack, text=_lbl, height=32, corner_radius=16, border_width=0,
-                                  bg_color="transparent", width=max(96, 8 * len(_lbl) + 56),
+                b = ctk.CTkButton(vtrack, text=_lbl, height=34, corner_radius=17, border_width=0,
+                                  bg_color=("#EAE8E3", "#1E2329"), font=FONT_UI,
+                                  width=max(110, 9 * len(_lbl) + 64),
                                   command=lambda k=_k: self.set_view(k))
                 b.pack(side="left", padx=3, pady=3)
                 self._view_btns[_k] = b
@@ -3794,16 +3979,20 @@ def build_gui():
 
             filt = ctk.CTkFrame(right, fg_color="transparent")
             filt.pack(fill="x", pady=(0, 8))
-            self.f_year = ctk.CTkComboBox(filt, values=[s_tr("All years")], width=140, corner_radius=8, command=lambda _v: self.refresh_table())
+            self.f_year = ctk.CTkComboBox(filt, values=[s_tr("All years")], width=140, height=34,
+                                          corner_radius=8, font=FONT_UI, command=lambda _v: self.refresh_table())
             cset(self.f_year, "All years")
             self.f_year.pack(side="left", padx=(0, 8))
-            self.f_state = ctk.CTkComboBox(filt, values=[s_tr("All states")] + [s_tr(s) for s in STATES], width=150, corner_radius=8, command=lambda _v: self.refresh_table())
+            self.f_state = ctk.CTkComboBox(filt, values=[s_tr("All states")] + [s_tr(s) for s in STATES], width=150,
+                                           height=34, corner_radius=8, font=FONT_UI, command=lambda _v: self.refresh_table())
             cset(self.f_state, "All states")
             self.f_state.pack(side="left", padx=(0, 8))
-            self.f_type = ctk.CTkComboBox(filt, values=[s_tr("All types")] + [s_tr(t) for t in ATTACK_TYPES], width=200, corner_radius=8, command=lambda _v: self.refresh_table())
+            self.f_type = ctk.CTkComboBox(filt, values=[s_tr("All types")] + [s_tr(t) for t in ATTACK_TYPES], width=200,
+                                          height=34, corner_radius=8, font=FONT_UI, command=lambda _v: self.refresh_table())
             cset(self.f_type, "All types")
             self.f_type.pack(side="left", padx=(0, 8))
-            self.f_group = ctk.CTkComboBox(filt, values=[s_tr(g) for g in GROUP_FILTERS], width=200, corner_radius=8, command=lambda _v: self.refresh_table())
+            self.f_group = ctk.CTkComboBox(filt, values=[s_tr(g) for g in GROUP_FILTERS], width=200, height=34,
+                                           corner_radius=8, font=FONT_UI, command=lambda _v: self.refresh_table())
             cset(self.f_group, GROUP_FILTERS[0])
             self.f_group.pack(side="left", padx=(0, 8))
             clear_btn = make_secondary_btn(filt, ui_s("Clear"), width=70, command=self.clear_filters)
@@ -3832,24 +4021,28 @@ def build_gui():
 
             btns = ctk.CTkFrame(right, fg_color="transparent")
             btns.pack(fill="x", pady=8)
-            self.edit_btn = make_secondary_btn(btns, ui_s("Edit selected"), height=30, command=self.edit_selected)
+            # prominent burgundy Add incident pill, left of Edit selected
+            make_primary_btn(btns, ui_s("Add incident"), PRIMARY_CRIMSON, PRIMARY_CRIMSON_HOVER,
+                             height=34, corner_radius=18,
+                             command=lambda: self.open_incident_dialog(None)).pack(side="left", padx=(0, 6))
+            self.edit_btn = make_secondary_btn(btns, ui_s("Edit selected"), height=34, command=self.edit_selected)
             self.edit_btn.pack(side="left", padx=(0, 6))
-            self.del_btn = make_secondary_btn(btns, ui_s("Delete selected"), height=30, command=self.delete_selected)
+            self.del_btn = make_secondary_btn(btns, ui_s("Delete selected"), height=34, command=self.delete_selected)
             self.del_btn.pack(side="left", padx=(0, 6))
-            self.src_btn = make_secondary_btn(btns, ui_s("Open source link"), height=30, command=self.open_source)
+            self.src_btn = make_secondary_btn(btns, ui_s("Open source link"), height=34, command=self.open_source)
             self.src_btn.pack(side="left", padx=(0, 6))
-            self.case_btn = make_secondary_btn(btns, ui_s("View Case File"), height=30,
+            self.case_btn = make_secondary_btn(btns, ui_s("View Case File"), height=34,
                                                command=self.view_case_file_selected)
             self.case_btn.pack(side="left", padx=(0, 6))
             # burgundy reserved for the primary action only; utilities are clean white buttons
-            make_secondary_btn(btns, ui_s("Export JSON"), height=30,
+            make_secondary_btn(btns, ui_s("Export JSON"), height=34,
                                command=self.export_json).pack(side="left", padx=(0, 6))
-            make_secondary_btn(btns, ui_s("Export CSV"), height=30,
+            make_secondary_btn(btns, ui_s("Export CSV"), height=34,
                                command=self.export_csv).pack(side="left", padx=(0, 6))
-            make_secondary_btn(btns, ui_s("Import JSON..."), height=30,
+            make_secondary_btn(btns, ui_s("Import JSON..."), height=34,
                                command=self.import_json).pack(side="left", padx=(0, 6))
             self.sample_btn = make_secondary_btn(btns, ui_s("Load 3 sample records"),
-                                                 height=30, command=self.load_samples)
+                                                 height=34, command=self.load_samples)
             self.sample_btn.pack(side="right")
 
         # ----- overview tab: interactive Matplotlib dashboard (7 views) -----
@@ -3893,12 +4086,14 @@ def build_gui():
             row2.grid_columnconfigure(3, weight=1)
 
             self.ov_tabs = PillTabs(tab, per_row=5)   # 10 chart pills in a 2x5 wrapping grid
+            self.ov_tabs.command = lambda: self.refresh_overview()  # pill click re-renders
             self.ov_tabs.pack(fill="both", expand=True, padx=10, pady=8)
             self.figs = {}
             self.canvases = {}
             self.ov_toolbars = {}
             self._ov_rows = []
             self._ov_ready = False   # matplotlib figures built lazily on first visit
+            self._ov_drawn = False   # True once the 10 figures have been rendered at least once
             self._chart_theme_dirty = False
             views = ["Bar chart", "Pie / donut", "Mexico map", "Timeline", "Heatmap",
                      "Escalation", "Gaps & Roles", "Line graph", "Bubble chart", "Packed bubbles"]
@@ -4065,9 +4260,11 @@ def build_gui():
         def _style_lang_btns(self):
             for code, b in self.lang_btns.items():
                 if code == LANG_MODE[0]:
-                    b.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"), text_color="#FFFFFF")
+                    b.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"), text_color="#FFFFFF",
+                                font=FONT_SM_B)
                 else:
-                    b.configure(fg_color="transparent", hover_color=T2("border"), text_color="#94A3B8")
+                    b.configure(fg_color="transparent", hover_color=T2("border"), text_color="#94A3B8",
+                                font=FONT_SM)
 
         # ----- journalists tab: sortable/searchable dossier directory -----
         def _build_journalists_tab(self):
@@ -4076,7 +4273,8 @@ def build_gui():
             tab.grid_rowconfigure(1, weight=1)
             top = ctk.CTkFrame(tab, fg_color="transparent")
             top.pack(fill="x", pady=(0, 8))
-            self.jq = ctk.CTkEntry(top, placeholder_text=ui_s("Search journalists..."), width=260)
+            self.jq = ctk.CTkEntry(top, placeholder_text=ui_s("Search journalists..."), width=260,
+                                   height=34, corner_radius=8, font=FONT_UI)
             self.jq.pack(side="left", padx=(0, 8))
             self.jq.bind("<KeyRelease>", lambda _e: self._debounce(120, "jsearch", self.refresh_journalists))
             self.small += [self.jq]
@@ -4160,6 +4358,10 @@ def build_gui():
             for win in list(self.case_windows.values()):
                 if win.winfo_exists():
                     win.apply_lang()
+            dlg = getattr(self, "_form_dialog", None)
+            if dlg is not None and dlg.winfo_exists():
+                translate_tree(dlg)
+                self._update_target_fields()
             aw = getattr(self, "_about_win", None)
             if aw is not None and aw.winfo_exists():
                 translate_tree(aw)
@@ -4218,10 +4420,13 @@ def build_gui():
             self.refresh_overview()
 
         def refresh_overview(self):
-            # cache key: only data mutations, theme or language changes force a
-            # re-render - revisiting/resizing with the same key is a no-op
-            key = (getattr(self, "_db_mutation", 0), THEME_MODE[0], LANG_MODE[0])
-            if (getattr(self, "_ov_ready", False) and key == getattr(self, "_ov_key", None)
+            # cache key: data mutations, theme, language, the active filter values
+            # and the Group-by selection all force a re-render - anything else
+            # (revisiting/resizing with the same key) is a no-op
+            key = (getattr(self, "_db_mutation", 0), THEME_MODE[0], LANG_MODE[0],
+                   tuple(craw(c) for c in self.ov_filters.values()), craw(self.ov_group))
+            if (getattr(self, "_ov_ready", False) and getattr(self, "_ov_drawn", False)
+                    and key == getattr(self, "_ov_key", None)
                     and not getattr(self, "_chart_theme_dirty", False)):
                 return
             self._ov_key = key
@@ -4262,6 +4467,7 @@ def build_gui():
                 self._draw_packed(rows)
                 # fast Agg raster snapshot per chart, keyed by (mutation, theme, lang)
                 # via self._ov_key - used for instant re-display without recompute
+                self._ov_drawn = True
                 try:
                     self._chart_png_cache = {}
                     for name, fig in self.figs.items():
@@ -4411,7 +4617,11 @@ def build_gui():
             ax.set_aspect("equal")
             ax.axis("off")
             ax.set_title(f"Cases per state (n={len(rows)})", pad=12, color=INK)
-            fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=ax, shrink=0.55, label="Cases")
+            cb = fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=ax, shrink=0.55, label="Cases")
+            cb.set_label("Cases", color=INK)
+            cb.ax.tick_params(colors=INK, labelsize=8)
+            for _t in cb.ax.get_yticklabels():
+                _t.set_color(INK)
             # municipal hotspot overlay: proportional burgundy circles
             if getattr(self, "show_hotspots", None) is not None and self.show_hotspots.get():
                 agg = {}
@@ -4524,7 +4734,11 @@ def build_gui():
                 ax.grid(which="minor", color="white", linewidth=1.5)
                 ax.tick_params(which="minor", length=0)
                 ax.set_title(f"{row_name} × Attack type (top {len(rord)} rows, n={len(rows)})", color=INK)
-                fig.colorbar(im, ax=ax, shrink=0.8, label="Cases")
+                cb = fig.colorbar(im, ax=ax, shrink=0.8, label="Cases")
+                cb.set_label("Cases", color=INK)
+                cb.ax.tick_params(colors=INK, labelsize=8)
+                for _t in cb.ax.get_yticklabels():
+                    _t.set_color(INK)
                 self._style_ax(ax, grid_axis=None)   # keep crisp white cell gridlines only
                 ax.grid(which="minor", color="white", linewidth=1.5)  # re-assert after style pass
             fig.subplots_adjust(bottom=0.30, left=0.24, top=0.90, right=0.86)
@@ -5015,29 +5229,30 @@ def build_gui():
 
         # ----- form logic -----
         def _update_target_fields(self):
-            """Conditional sidebar fields: News Outlet target hides person-only
-            fields; the GBV dropdown appears only for Female / Non-binary journalists."""
+            """Conditional form fields (grid-based): News Outlet target hides
+            person-only fields; the GBV dropdown appears only for Female /
+            Non-binary journalists."""
+            if not getattr(self, "f", None) or not self.f["target_type"].winfo_exists():
+                return
             is_outlet = craw(self.f["target_type"]) == "News Outlet"
             gender = craw(self.f["gender"])
             show_person = not is_outlet
             show_gbv = show_person and gender in ("Female", "Non-binary")
             self.f_labels["victim"].configure(
                 text=ui_s("News outlet name *") if is_outlet else ui_s("Journalist / media worker *"))
-            anchor = self.f_labels["type"]
-            # outlet-targeted attacks: hide the redundant Media outlet input too
-            for key in ("outlet", "role", "gender", "vulnerable_group"):
-                if show_person:
-                    self.f_labels[key].pack(anchor="w", padx=6, pady=(8, 2), before=anchor)
-                    self.f[key].pack(fill="x", padx=6, pady=(0, 2), before=anchor)
+
+            def show(key, on):
+                r, lc, wc = self.f_rows[key]
+                if on:
+                    self.f_labels[key].grid(row=r, column=lc, sticky="w", padx=6, pady=(8, 2))
+                    self.f[key].grid(row=r, column=wc, sticky="ew", padx=6, pady=(0, 2))
                 else:
-                    self.f_labels[key].pack_forget()
-                    self.f[key].pack_forget()
-            if show_gbv:
-                self.f_labels["gender_violence"].pack(anchor="w", padx=6, pady=(8, 2), before=anchor)
-                self.f["gender_violence"].pack(fill="x", padx=6, pady=(0, 2), before=anchor)
-            else:
-                self.f_labels["gender_violence"].pack_forget()
-                self.f["gender_violence"].pack_forget()
+                    self.f_labels[key].grid_remove()
+                    self.f[key].grid_remove()
+            # outlet-targeted attacks: hide the redundant person-only inputs too
+            for key in ("outlet", "role", "gender", "vulnerable_group"):
+                show(key, show_person)
+            show("gender_violence", show_gbv)
             self._update_link_pill()   # pill only shows for Journalist targets
 
         _COMBO_KEYS = {"state", "target_type", "gender", "gender_violence", "vulnerable_group",
@@ -5050,20 +5265,25 @@ def build_gui():
             w.insert(0, val or "")
 
         def _update_link_pill(self):
+            if not getattr(self, "f", None) or not self.f["target_type"].winfo_exists():
+                return
             jid = getattr(self, "selected_journalist_id", None)
             j = get_journalist(self.con, jid) if jid else None
             if j and craw(self.f["target_type"]) == "Journalist":
                 self.link_pill_lbl.configure(
                     text=ui_s("Linked to Case File:") + " %s · %s" % (j["name"], j.get("outlet") or "—"))
-                self.link_pill.pack(anchor="w", padx=6, pady=(0, 2), after=self.f["victim"])
+                vr = self.f_rows["victim"][0]
+                self.link_pill.grid(row=vr + 1, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 2))
             else:
                 if not j:
                     self.selected_journalist_id = None
-                self.link_pill.pack_forget()
+                if self.link_pill.winfo_exists():
+                    self.link_pill.grid_remove()
 
         def _unlink_journalist(self):
             self.selected_journalist_id = None
-            self.link_pill.pack_forget()
+            if getattr(self, "link_pill", None) is not None and self.link_pill.winfo_exists():
+                self.link_pill.grid_remove()
 
         def _ac_hide(self):
             if getattr(self, "_ac_win", None) is not None:
@@ -5145,11 +5365,11 @@ def build_gui():
                 txt = "%s — %s (%s)" % (m.get("name") or "", m.get("outlet") or "—", m.get("state") or "—")
                 ctk.CTkButton(dlg, text=ui_s("Link to existing:") + " " + txt, anchor="w",
                               fg_color=T2("card"), hover_color=T2("sub"), text_color=T2("ink"),
-                              height=30, command=lambda jid=m["id"]: (result.__setitem__("choice", jid), dlg.destroy())
+                              height=34, command=lambda jid=m["id"]: (result.__setitem__("choice", jid), dlg.destroy())
                               ).pack(fill="x", padx=16, pady=3)
             ctk.CTkButton(dlg, text="+ " + ui_s("Create new profile for") + ' "%s"' % typed,
                           anchor="w", fg_color=("#881337", "#881337"), text_color="#FFFFFF",
-                          height=30, command=lambda: (result.__setitem__("choice", "new"), dlg.destroy())
+                          height=34, command=lambda: (result.__setitem__("choice", "new"), dlg.destroy())
                           ).pack(fill="x", padx=16, pady=(8, 4))
             ctk.CTkButton(dlg, text=ui_s("Cancel"), anchor="w", fg_color="transparent",
                           hover_color=T2("sub"), text_color=T2("ink_soft"), height=26,
@@ -5202,6 +5422,11 @@ def build_gui():
 
         def reset_form(self):
             self.editing_id = None
+            # no dialog open (or already destroyed): just clear the edit state
+            if not getattr(self, "f", None) or not self.f["date"].winfo_exists():
+                self.selected_journalist_id = None
+                self._ac_hide()
+                return
             for k, w in self.f.items():
                 if isinstance(w, ctk.CTkTextbox):
                     w.delete("1.0", "end")
@@ -5212,12 +5437,16 @@ def build_gui():
                 else:
                     w.delete(0, "end")
             self._update_target_fields()
-            self.form_title.configure(text=ui_s("Add an incident"))
-            self.save_btn.configure(text=ui_s("Save incident"))
-            self.cancel_btn.pack_forget()
+            if self.form_title.winfo_exists():
+                self.form_title.configure(text=ui_s("Add an incident"))
+            if self.save_btn.winfo_exists():
+                self.save_btn.configure(text=ui_s("Save incident"))
+            if self.cancel_btn.winfo_exists():
+                self.cancel_btn.pack_forget()
             self.selected_journalist_id = None
             self._ac_hide()
-            self.link_pill.pack_forget()
+            if self.link_pill.winfo_exists():
+                self.link_pill.grid_remove()
 
         def on_save(self):
             rec = self.read_form()
@@ -5263,6 +5492,10 @@ def build_gui():
                 ensure_journalist_for_incident(self.con, rec["victim"], rec["outlet"], rec["state"])
             self.reset_form()
             self.refresh()
+            # close the Add/Edit modal after a successful save
+            dlg = getattr(self, "_form_dialog", None)
+            if dlg is not None and dlg.winfo_exists():
+                dlg.close()
 
         def load_into_form(self, rec):
             self.editing_id = rec["id"]
@@ -5307,9 +5540,11 @@ def build_gui():
             self.view_mode = mode
             for k, b in self._view_btns.items():
                 if k == mode:
-                    b.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"), text_color="#FFFFFF")
+                    b.configure(fg_color=T2("pill"), hover_color=T2("pill_hover"), text_color="#FFFFFF",
+                                font=FONT_UI_B)
                 else:
-                    b.configure(fg_color="transparent", hover_color=T2("sub"), text_color=T2("track_text"))
+                    b.configure(fg_color="transparent", hover_color=T2("sub"), text_color=T2("track_text"),
+                                font=FONT_UI)
             if mode == "cards":
                 self.table.pack_forget()
                 self.feed.pack(fill="both", expand=True)
@@ -5317,6 +5552,68 @@ def build_gui():
                 self.feed.pack_forget()
                 self.table.pack(fill="both", expand=True)
             self.refresh_table()
+
+        def _app_narr_set(self, label, raw, table=None, rowid=None, base=None):
+            """Same translation helper/cache as CaseFileWindow._narr_set, for the
+            Records Card Feed: original immediately if same language, cached
+            translation instantly, otherwise background-thread translation with
+            a Translated/Traducido badge. The DB original is never touched."""
+            target = LANG_MODE[0]
+            if not (raw or "").strip():
+                try:
+                    label.configure(text="")
+                except Exception:
+                    pass
+                return
+            if detect_lang(raw) == target:
+                try:
+                    label.configure(text=raw)
+                except Exception:
+                    pass
+                return
+            cached = cache_get(self.con, raw, target)
+            if cached is not None:
+                try:
+                    label.configure(text=cached + " " + narr_badge())
+                except Exception:
+                    pass
+                return
+            try:
+                label.configure(text=raw)   # original right away
+            except Exception:
+                pass
+            key = _text_hash(raw) + "|" + target
+            if key in self._narr_queued:
+                return
+            self._narr_queued.add(key)
+
+            def work():
+                # sqlite connections are thread-bound: use a private one here
+                out, was = raw, False
+                try:
+                    con2 = connect()
+                    try:
+                        out, was = translate_text(con2, raw, target)
+                        if was and table and rowid and base:
+                            cache_put_field(con2, table, rowid, base, target, out)
+                    finally:
+                        con2.close()
+                except Exception:
+                    pass
+
+                def done():
+                    self._narr_queued.discard(key)
+                    try:
+                        if label.winfo_exists():
+                            label.configure(text=(out + " " + narr_badge()) if was else raw)
+                    except Exception:
+                        pass
+                try:
+                    self.after(0, done)
+                except Exception:
+                    pass
+
+            threading.Thread(target=work, daemon=True).start()
 
         def _render_feed(self, rows):
             """LinkedIn-style incident cards: avatar, bold clickable name, metadata,
@@ -5335,61 +5632,71 @@ def build_gui():
                 top = ctk.CTkFrame(card, fg_color="transparent")
                 top.pack(fill="x", padx=14, pady=(10, 2))
                 initials = "".join(wd[0] for wd in (r["victim"] or "?").split()[:2]).upper() or "?"
-                av = ctk.CTkFrame(top, width=36, height=36, corner_radius=999, fg_color=T2("pill"))
+                av = ctk.CTkFrame(top, width=42, height=42, corner_radius=21, fg_color=T2("pill"))
                 av.pack(side="left", padx=(0, 10))
                 av.pack_propagate(False)
                 ctk.CTkLabel(av, text=initials, text_color="#FFFFFF",
-                             font=ctk.CTkFont(size=12, weight="bold")).pack(expand=True)
-                ctk.CTkButton(top, text=r["victim"] or "—", anchor="w", fg_color="transparent",
-                              hover_color=T2("sub"), text_color=T2("ink"), height=24,
-                              font=ctk.CTkFont(size=12, weight="bold"),
-                              command=lambda rr=r: self.open_case_file_for_record(rr)
-                              ).pack(side="left", fill="x", expand=True)
+                             font=("Georgia", 15, "bold")).pack(expand=True)
+                nb = ctk.CTkButton(top, text=r["victim"] or "—", anchor="w", fg_color="transparent",
+                              hover_color=T2("sub"), text_color=T2("ink"), height=34,
+                              font=("Georgia", 22, "bold"),
+                              command=lambda rr=r: self.open_case_file_for_record(rr))
+                nb._mpt_keep_font = True
+                nb.pack(side="left", fill="x", expand=True)
                 ctk.CTkLabel(top, text=r["date"], text_color=T2("muted"),
-                             font=ctk.CTkFont(size=10)).pack(side="right")
+                             font=("Segoe UI", 15, "bold")).pack(side="right")
                 meta = " · ".join(x for x in [r.get("outlet"), r.get("role"), r.get("state")] if x) or "—"
                 ctk.CTkLabel(card, text=meta, text_color=T2("muted"), anchor="w",
-                             font=ctk.CTkFont(size=10)).pack(anchor="w", padx=14)
+                             font=("Segoe UI", 15)).pack(anchor="w", padx=14)
                 prow = ctk.CTkFrame(card, fg_color="transparent")
                 prow.pack(fill="x", padx=14, pady=(4, 2))
-                pill = ctk.CTkFrame(prow, fg_color=T2("sub"), corner_radius=999, height=22)
+                pill = ctk.CTkFrame(prow, fg_color=T2("sub"), corner_radius=999, height=30)
                 pill.pack(side="left")
                 ctk.CTkLabel(pill, text=s_tr(r["type"]), text_color=T2("ink_soft"),
-                             font=ctk.CTkFont(size=9, weight="bold")).pack(padx=8, pady=1)
+                             font=("Segoe UI", 14, "bold")).pack(padx=12, pady=4)
                 if (r.get("target_type") or "Journalist") == "News Outlet":
-                    p2 = ctk.CTkFrame(prow, fg_color="#EDE9FE", corner_radius=999, height=22)
+                    p2 = ctk.CTkFrame(prow, fg_color="#EDE9FE", corner_radius=999, height=30)
                     p2.pack(side="left", padx=4)
                     ctk.CTkLabel(p2, text="Outlet", text_color="#5B21B6",
-                                 font=ctk.CTkFont(size=9, weight="bold")).pack(padx=8, pady=1)
+                                 font=("Segoe UI", 14, "bold")).pack(padx=12, pady=4)
                 if (r.get("gender_violence") or "No") != "No":
-                    p3 = ctk.CTkFrame(prow, fg_color="#FCE7F3", corner_radius=999, height=22)
+                    p3 = ctk.CTkFrame(prow, fg_color="#FCE7F3", corner_radius=999, height=30)
                     p3.pack(side="left", padx=4)
                     ctk.CTkLabel(p3, text="GBV", text_color="#9D174D",
-                                 font=ctk.CTkFont(size=9, weight="bold")).pack(padx=8, pady=1)
+                                 font=("Segoe UI", 14, "bold")).pack(padx=12, pady=4)
                 notes = (r.get("notes") or "").strip()
                 if notes:
-                    short = notes if len(notes) <= 160 else notes[:157] + "…"
-                    ctk.CTkLabel(card, text=short, text_color=T2("ink_soft"), anchor="w",
-                                 justify="left", wraplength=560,
-                                 font=ctk.CTkFont(size=11)).pack(anchor="w", padx=14, pady=(2, 6))
+                    # up to ~500 chars, then dynamic wraplength spans the full card width
+                    short = notes if len(notes) <= 500 else notes[:497] + "…"
+                    nlbl = ctk.CTkLabel(card, text=short, text_color=T2("ink_soft"), anchor="w",
+                                        justify="left", wraplength=560,
+                                        font=("Segoe UI", 18))
+                    nlbl._mpt_role = "soft"
+                    nlbl._mpt_keep_font = True
+                    nlbl.pack(anchor="w", fill="x", padx=14, pady=(8, 10))
+                    card.bind("<Configure>",
+                              lambda e, _l=nlbl: _l.configure(wraplength=max(360, e.width - 215)),
+                              add="+")
+                    # same EN/ES translation helper + SQLite cache as the dossier
+                    self._app_narr_set(nlbl, short, "incidents", r["id"], "notes")
                 ctk.CTkFrame(card, fg_color=T2("border"), height=1).pack(fill="x", padx=14, pady=(2, 0))
                 bot = ctk.CTkFrame(card, fg_color="transparent")
                 bot.pack(fill="x", padx=14, pady=(6, 10))
                 loc = ", ".join(x for x in [r.get("municipality"), r.get("state")] if x) or "—"
                 ctk.CTkLabel(bot, text=loc + "  ·  " + s_tr(r.get("perpetrator") or "—"),
-                             text_color=T2("muted"), font=ctk.CTkFont(size=10), anchor="w").pack(side="left")
+                             text_color=T2("muted"), font=("Segoe UI", 15), anchor="w").pack(side="left")
                 if r.get("source"):
                     from urllib.parse import urlparse as _up
                     dom = _up(r["source"]).netloc or r["source"]
                     # transparent-background link: accent blue text, underline on hover,
                     # bg matches the card so there is never a white box in Dark Mode
                     l = tk.Label(bot, text=dom, fg=cur(("#0A66C2", "#70B5F9")), bg=cur(T2("card")),
-                                 cursor="hand2", anchor="w", font=("Segoe UI", 9, "normal"))
+                                 cursor="hand2", anchor="w", font=("Segoe UI", 16, "underline"))
                     l.pack(side="right", padx=(6, 0))
                     l.bind("<Button-1>", lambda e, u=r["source"]: _open_web(u))
 
                     def _hov(e, on, _l=l):
-                        _l.configure(font=("Segoe UI", 9, "underline" if on else "normal"))
+                        _l.configure(font=("Segoe UI", 16, "bold underline" if on else "underline"))
                     l.bind("<Enter>", lambda e: _hov(e, True))
                     l.bind("<Leave>", lambda e: _hov(e, False))
                 for w in (card, top):
@@ -5484,10 +5791,17 @@ def build_gui():
             self.case_windows.pop(win.jid, None)
             win.destroy()
 
+        def open_incident_dialog(self, rec=None):
+            """Open the centered Add/Edit Incident modal (rec=None -> Add)."""
+            self._ac_hide()
+            dlg = IncidentFormDialog(self, rec)
+            self._form_dialog = dlg
+            return dlg
+
         def edit_record_by_id(self, rid):
             row = self.con.execute("SELECT * FROM incidents WHERE id=?", (rid,)).fetchone()
             if row:
-                self.load_into_form(row_to_dict(row))
+                self.open_incident_dialog(row_to_dict(row))
 
         def edit_selected(self):
             rid = self.selected_id()
@@ -5576,7 +5890,6 @@ def build_gui():
             self.refresh_table()
             self._dirty_journalists = False
             self.refresh_journalists()
-            self.refresh_dossiers()
             rows = all_records(self.con)
             m = compute_metrics(rows)
             self.stat_nums["total"].configure(text=str(m["total"]))
@@ -5675,6 +5988,11 @@ def main():
     _splash_text("Loading database...")
     app = build_gui()
     _splash_text("Ready")
+    # keep the native splash up until the main window is actually mapped on screen
+    try:
+        app.update_idletasks()
+    except Exception:
+        pass
     _splash_close()
     # closing the native splash can reset the window icon - re-apply it explicitly
     try:

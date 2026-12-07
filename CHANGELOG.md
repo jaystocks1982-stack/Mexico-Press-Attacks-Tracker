@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.1.0 — 2026-12-06
+
+Editorial typography overhaul, full-width layouts, modal workflows, and Overview chart fixes.
+
+### UI / UX
+- **Editorial typography (mexicopressmonitor.org style):** crisp `Georgia` serif headings (app title, card-feed names, dossier banner, KPI numbers, chart section headers) paired with high-legibility `Segoe UI` body text across the Card Feed, Table View, Journalists directory, Case File dossiers, and all modal dialogs — scaled for 4K/high-DPI legibility with dynamic `wraplength` so long lines never clip at the right edge.
+- **Full-width layouts:** removed the redundant right-hand sidebars (Quick Dossiers, incident form) — Records Card Feed / Table View and the Journalists directory now span the full window width; KPI strip redesigned as a compact stacked number-over-label bar with hairline dividers.
+- **Modal workflows:** "Add incident" / "Edit selected" now open a centered `IncidentFormDialog`; "Edit Profile" in the dossier opens a centered 760x620 `ProfileEditDialog` with a two-column form grid.
+- **Bilingual polish:** Card Feed narratives now use the same offline EN/ES translation helper + SQLite cache as the Case File (with Translated/Traducido badge); fixed the Spanish-mode top-bar squeeze (fixed-size EN|ES switcher, tightened header padding, localized "Agregar incidente").
+- **Startup:** PerMonitorV2 DPI manifest embedded in the exe (no splash jump on high-DPI), `withdraw()` → build → `deiconify()` so there is zero blank white flash between the native splash and the fully painted window.
+
+### Overview analytics fixes
+- Restored chart-type pill switching (Bar, Pie/Donut, Mexico Map, Timeline, Heatmap, Escalation, Gaps & Roles, Line, Bubble, Packed Bubbles) — the render cache key now includes the active filters and Group-by selection, and every pill click re-renders.
+- Mexico map and heatmap colorbar tick labels + "Cases" label now follow the active theme (legible in Dark Mode).
+
+
 ## v2.0.0 — 2026-12-05
 
 Major UI/UX overhaul and performance release.
