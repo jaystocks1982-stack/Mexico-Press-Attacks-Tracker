@@ -1,5 +1,12 @@
 # Changelog
 
+## v2.1.2 — 2026-12-22
+
+### Features
+- Lightweight, non-blocking **update checker**: ~2s after launch a daemon thread queries the GitHub Releases API (`urllib.request`, 5s timeout, stdlib only). If a newer tag exists, a dismissible editorial-style banner offers **Download Update** (downloads the Setup.exe asset to Downloads, launches it, closes the app so Inno Setup can overwrite the exe) or **Dismiss**. **Check for Updates** button added to About / Credits for manual checks. Fails silently when offline; never touches incidents.db, db_path.txt, or ui_settings.json.
+- Fixes: Overview canvas reliably draws when the tab is opened while matplotlib is still loading; chart-render errors are shown on the page instead of a silent blank frame; new selftest check renders a matplotlib PNG.
+
+
 ## v2.1.1 — 2026-12-18
 
 Startup stability and Journalists-directory workflow release.

@@ -81,6 +81,64 @@ def _splash_text(msg):
             pass
 
 
+GITHUB_REPO = "jaystocks1982-stack/Mexico-Press-Attacks-Tracker"
+GITHUB_LATEST_API = "https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO
+
+
+def _ver_tuple(v):
+    """'v2.1.2' / '2.1.2' -> (2, 1, 2); unparsable -> (0, 0, 0)."""
+    try:
+        parts = str(v).strip().lstrip("vV").split(".")
+        t = tuple(int("".join(ch for ch in p if ch.isdigit()) or 0) for p in parts[:3])
+        return t + (0,) * (3 - len(t))
+    except Exception:
+        return (0, 0, 0)
+
+
+def fetch_latest_release(timeout=5):
+    """GET the latest GitHub release. Stdlib only. Returns the parsed JSON
+    dict, or None on ANY network/JSON/HTTP error (offline, rate-limited...)."""
+    import urllib.request
+    import json as _json
+    try:
+        req = urllib.request.Request(
+            GITHUB_LATEST_API,
+            headers={"User-Agent": "MexicoPressTracker/%s" % APP_VERSION,
+                     "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return _json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def check_latest_release():
+    """Returns (tag, html_url, setup_asset_url) of the latest release if it is
+    newer than APP_VERSION, else None. Never raises."""
+    try:
+        rel = fetch_latest_release()
+        if not rel:
+            return None
+        tag = str(rel.get("tag_name") or "")
+        if _ver_tuple(tag) <= _ver_tuple(APP_VERSION):
+            return None
+        asset = None
+        for a in rel.get("assets") or []:
+            n = str(a.get("name") or "")
+            if n.lower().endswith("setup.exe") or "setup" in n.lower() and n.lower().endswith(".exe"):
+                asset = a.get("browser_download_url")
+                break
+        if asset is None:
+            for a in rel.get("assets") or []:
+                if str(a.get("name") or "").lower().endswith(".exe"):
+                    asset = a.get("browser_download_url")
+                    break
+        return tag, rel.get("html_url") or ("https://github.com/%s/releases" % GITHUB_REPO), asset
+    except Exception:
+        return None
+
+
 def _trace(msg):
     """Env-gated startup trace (MPT_TRACE=1) to diagnose frozen launches."""
     if os.environ.get("MPT_TRACE"):
@@ -101,7 +159,7 @@ def _splash_close():
             pass
 
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 
 
 # ---------------- Reference data (mirrors index.html) ----------------
@@ -1499,6 +1557,12 @@ UI_ES = {
     "Search name, outlet, place, notes...": "Buscar nombre, medio, lugar, notas...",
     "Clear": "Limpiar", "Edit selected": "Editar seleccionado", "Delete selected": "Eliminar seleccionado",
     "Open source link": "Abrir enlace fuente", "View Case File": "Ver expediente",
+    "Update available: %s is ready.": "Actualización disponible: %s lista.",
+    "Download Update": "Descargar actualización", "Dismiss": "Descartar",
+    "Check for Updates": "Buscar actualizaciones",
+    "You are up to date (%s).": "Ya tienes la versión más reciente (%s).",
+    "Update check failed (offline?).": "No se pudo comprobar la actualización (¿sin conexión?).",
+    "Downloading update...": "Descargando actualización...",
     "Open Dossier": "Abrir expediente", "Delete Dossier": "Eliminar expediente",
     "Delete dossier": "Eliminar expediente",
     "Delete the dossier for %s? This cannot be undone.": "¿Eliminar el expediente de %s? Esta acción no se puede deshacer.",
@@ -2005,6 +2069,26 @@ def run_selftest():
         check("pdf export escapes XML chars", os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 500)
     except Exception:
         check("pdf export escapes XML chars", False)
+
+    # Overview chart pipeline check: matplotlib must import and render a real
+    # figure to PNG (catches missing mpl-data/fonts/DLLs in the frozen build)
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        _fig, _ax = plt.subplots()
+        _ax.bar(["A", "B", "C"], [3, 7, 5])
+        _buf = io.BytesIO()
+        _fig.savefig(_buf, format="png", dpi=100)
+        plt.close(_fig)
+        check("overview chart pipeline renders PNG", _buf.getbuffer().nbytes > 2000)
+    except Exception:
+        check("overview chart pipeline renders PNG", False)
+    # update-checker semver comparison (stdlib only, no network in selftest)
+    check("update checker semver compare",
+          _ver_tuple("v2.1.2") == (2, 1, 2) and _ver_tuple(APP_VERSION) == (2, 1, 2)
+          and _ver_tuple("v2.2.0") > _ver_tuple("v2.1.2") and _ver_tuple("v2.1.10") > _ver_tuple("v2.1.9")
+          and _ver_tuple("v2.1.1") < _ver_tuple("v2.1.2") and _ver_tuple("garbage") == (0, 0, 0))
     ok = all(c for _, c in results)
     lines = [("PASS " if passed else "FAIL ") + name for name, passed in results]
     lines.append("SELFTEST " + ("OK" if ok else "FAILED"))
@@ -3567,6 +3651,9 @@ def build_gui():
             app.save_btn = make_primary_btn(btnrow, ui_s("Save incident"), PRIMARY_CRIMSON,
                                             PRIMARY_CRIMSON_HOVER, command=app.on_save, corner_radius=18)
             app.save_btn.pack(side="left")
+            app.update_btn = make_secondary_btn(btnrow, ui_s("Check for Updates"), height=34,
+                                                command=app._manual_update_check)
+            app.update_btn.pack(side="left", padx=(8, 0))
             app.cancel_btn = make_secondary_btn(btnrow, ui_s("Cancel"), height=34, command=self.close)
             app.cancel_btn.pack(side="left", padx=8)
             if adding:
@@ -3658,6 +3745,9 @@ def build_gui():
             # idle warm-up: pre-populate the hidden tabs right after launch so
             # even the very first tab click does zero queries/rebuilds
             self.after(200, self._warm_views)
+            # non-blocking update check ~2s after the window is up (daemon thread)
+            self.update_banner = None
+            self.after(2000, self._schedule_update_check)
 
         def _warm_views(self):
             """Non-blocking warm-up ~200 ms after the main window renders."""
@@ -3697,7 +3787,8 @@ def build_gui():
                 try:
                     _load_mpl()
                 except Exception:
-                    pass
+                    import traceback
+                    globals()["_MPL_ERROR"] = traceback.format_exc()
                 try:
                     with open(geojson_path(), encoding="utf-8") as fh:
                         globals()["GEOJSON"] = json.load(fh)
@@ -3709,13 +3800,153 @@ def build_gui():
 
         def _safe_ensure_overview(self):
             try:
-                if not globals().get("_MPL_LOADED"):
-                    # matplotlib is still importing in the background daemon
-                    # thread - reschedule instead of blocking the Tk main thread
-                    # on the import lock (that froze startup)
-                    self.after(500, self._safe_ensure_overview)
+                if globals().get("_MPL_ERROR") and not globals().get("_MPL_LOADED"):
+                    self._show_overview_error(globals()["_MPL_ERROR"])
                     return
+                if not globals().get("_MPL_LOADED"):
+                    # try the import ourselves: returns False only while another
+                    # thread actively holds the import lock (never blocks); if it
+                    # returns False, reschedule - the background daemon (or this
+                    # retry) will finish the import and set _MPL_LOADED
+                    if not _load_mpl():
+                        self.after(500, self._safe_ensure_overview)
+                        return
                 self._ensure_overview()
+                # figures now exist: if the user is ALREADY sitting on the
+                # Overview tab, render the active chart right away (otherwise
+                # the canvas would stay blank until the next tab switch)
+                if getattr(self, "_ov_ready", False) and getattr(self, "_dirty_overview", False)                         and self.tabs.get() == "Overview":
+                    self._dirty_overview = False
+                    self.refresh_overview()
+            except Exception:
+                import traceback
+                self._show_overview_error(traceback.format_exc())
+
+        # ----- non-blocking GitHub Releases update checker -----
+        def _schedule_update_check(self):
+            threading.Thread(target=self._update_check_worker, args=(False,), daemon=True).start()
+
+        def _manual_update_check(self):
+            threading.Thread(target=self._update_check_worker, args=(True,), daemon=True).start()
+
+        def _update_check_worker(self, manual):
+            # runs on a daemon thread - never blocks the Tk main thread
+            res = check_latest_release()
+            try:
+                self.after(0, lambda: self._update_check_done(res, manual))
+            except Exception:
+                pass
+
+        def _update_check_done(self, res, manual):
+            if res:
+                tag, url, asset = res
+                self._show_update_banner(tag, url, asset)
+            elif manual:
+                try:
+                    messagebox.showinfo("Mexico Press Attacks Tracker",
+                                        ui_s("You are up to date (%s).") % ("v" + APP_VERSION))
+                except Exception:
+                    pass
+            # automatic check with no update (or offline): stay silent
+
+        def _show_update_banner(self, tag, url, asset):
+            try:
+                if self.update_banner is not None and self.update_banner.winfo_exists():
+                    return
+                b = ctk.CTkFrame(self, fg_color=("#FDF2F4", "#2A121A"), corner_radius=0,
+                                border_width=0, height=44)
+                b._mpt_role = "card"
+                # pack directly under the top nav bar (above the tab body)
+                b.pack(side="top", fill="x", before=getattr(self.tabs, "body", None))
+                b.pack_propagate(False)
+                ctk.CTkLabel(b, text=ui_s("Update available: %s is ready.") % tag,
+                             text_color=("#881337", "#FBCFE8"), anchor="w",
+                             font=FONT_UI_B).pack(side="left", padx=14)
+                make_secondary_btn(b, ui_s("Dismiss"), height=28,
+                                   command=self._dismiss_update_banner).pack(side="right", padx=(6, 12), pady=8)
+                make_primary_btn(b, ui_s("Download Update"), PRIMARY_CRIMSON, PRIMARY_CRIMSON_HOVER,
+                                 height=28, corner_radius=14,
+                                 command=lambda: self._download_and_install(asset or url, tag)).pack(side="right", padx=6, pady=8)
+                self.update_banner = b
+            except Exception:
+                pass
+
+        def _dismiss_update_banner(self):
+            try:
+                if self.update_banner is not None and self.update_banner.winfo_exists():
+                    self.update_banner.destroy()
+            except Exception:
+                pass
+            self.update_banner = None
+
+        def _download_and_install(self, asset_url, tag):
+            """Download the Setup.exe asset to Downloads on a daemon thread,
+            launch it, then close the app cleanly so Inno Setup can overwrite
+            the executable. Never touches incidents.db / db_path.txt / ui_settings.json."""
+            if not asset_url:
+                try:
+                    webbrowser.open(asset_url or ("https://github.com/%s/releases" % GITHUB_REPO))
+                except Exception:
+                    pass
+                return
+            try:
+                if self.update_banner is not None and self.update_banner.winfo_exists():
+                    for w in self.update_banner.winfo_children():
+                        if isinstance(w, ctk.CTkLabel):
+                            w.configure(text=ui_s("Downloading update..."))
+            except Exception:
+                pass
+
+            def work():
+                import urllib.request
+                try:
+                    dest_dir = os.path.join(os.path.expanduser("~"), "Downloads")
+                    os.makedirs(dest_dir, exist_ok=True)
+                    name = asset_url.split("/")[-1] or ("MexicoPressTracker_Setup_%s.exe" % tag)
+                    dest = os.path.join(dest_dir, name)
+                    req = urllib.request.Request(asset_url, headers={"User-Agent": "MexicoPressTracker/%s" % APP_VERSION})
+                    with urllib.request.urlopen(req, timeout=30) as resp, open(dest, "wb") as fh:
+                        while True:
+                            chunk = resp.read(1 << 20)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+
+                    def launch():
+                        try:
+                            os.startfile(dest)          # Inno Setup installer
+                        except Exception:
+                            try:
+                                webbrowser.open(dest)
+                            except Exception:
+                                pass
+                        # close cleanly (WAL checkpoint happens in main's finally)
+                        try:
+                            self.after(500, self.destroy)
+                        except Exception:
+                            pass
+                    self.after(0, launch)
+                except Exception:
+                    # fall back to opening the release page in the browser
+                    try:
+                        self.after(0, lambda: webbrowser.open("https://github.com/%s/releases" % GITHUB_REPO))
+                    except Exception:
+                        pass
+            threading.Thread(target=work, daemon=True).start()
+
+        def _show_overview_error(self, tb):
+            """Never leave a silent blank chart area: show the error on the
+            active Overview page so the failure is visible and diagnosable."""
+            try:
+                page = self.ov_tabs._pages.get(self.ov_tabs.get()) or next(iter(self.ov_tabs._pages.values()))
+                for w in page.winfo_children():
+                    if getattr(w, "_mpt_ov_err", False):
+                        w.destroy()
+                err = ctk.CTkLabel(page, text="Chart rendering failed:\n" + tb[-1500:],
+                                   text_color=("#B8294B", "#FF8A9A"), anchor="w",
+                                   justify="left", wraplength=700)
+                err._mpt_ov_err = True
+                err.pack(fill="both", expand=True, padx=12, pady=12)
             except Exception:
                 pass
 
@@ -4554,11 +4785,19 @@ def build_gui():
                 # pill state + visible frame already swapped by PillTabs.set();
                 # force a repaint now so the tab switch feels instant
                 self.update_idletasks()
-                self._ensure_overview()
-                if getattr(self, "_dirty_overview", True) or getattr(self, "_chart_theme_dirty", False):
+                try:
+                    self._ensure_overview()
+                except Exception:
+                    import traceback
+                    self._show_overview_error(traceback.format_exc())
+                if getattr(self, "_ov_ready", False) and                         (getattr(self, "_dirty_overview", True) or getattr(self, "_chart_theme_dirty", False)):
                     self._dirty_overview = False
                     self._chart_theme_dirty = False
-                    self.refresh_overview()   # data/theme changed while away: redraw now
+                    try:
+                        self.refresh_overview()   # data/theme changed while away: redraw now
+                    except Exception:
+                        import traceback
+                        self._show_overview_error(traceback.format_exc())
             elif tab == "Records":
                 if getattr(self, "_dirty_records", False):
                     self._dirty_records = False
