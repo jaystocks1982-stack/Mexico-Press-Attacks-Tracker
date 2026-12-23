@@ -248,6 +248,18 @@ def get_db_path():
     if env:
         return env
     if getattr(sys, "frozen", False):
+        # Explicit override: db_path.txt next to the .exe (e.g. pointing at a
+        # cloud-synced folder such as Proton Drive). Read with utf-8-sig so a
+        # BOM never corrupts the path; strip quotes and whitespace/newlines.
+        try:
+            p = os.path.join(os.path.dirname(sys.executable), "db_path.txt")
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8-sig") as fh:
+                    raw = fh.read().strip().strip('"').strip("'").strip()
+                if raw:
+                    return raw
+        except Exception:
+            pass
         # Flat onedir layout: the .exe sits in the install folder, but mutable
         # data (incidents.db, photos/, ui_settings.json, flag caches) lives in
         # the per-user writable directory created above.
@@ -667,7 +679,12 @@ def merge_duplicate_journalists(con):
 
 
 def connect():
-    con = sqlite3.connect(get_db_path(), timeout=5)
+    db = get_db_path()
+    try:
+        os.makedirs(os.path.dirname(db), exist_ok=True)
+    except Exception:
+        pass
+    con = sqlite3.connect(db, timeout=5)
     con.row_factory = sqlite3.Row
     # WAL + busy timeout so background translation-cache writes never hit
     # "database is locked"; foreign keys on for referential integrity.
@@ -859,7 +876,12 @@ def fetch_article_metadata(url, allow_file=False):
 
 
 def photos_dir():
-    return os.path.join(os.path.dirname(get_db_path()), "photos")
+    db_dir = os.path.dirname(get_db_path())
+    # cloud-sync layout: <root>/Database/incidents.db + <root>/Images/*.jpg
+    sib = os.path.join(os.path.dirname(db_dir), "Images")
+    if os.path.isdir(sib):
+        return sib
+    return os.path.join(db_dir, "photos")
 
 
 def save_portrait(src_path, jid):
@@ -6146,8 +6168,20 @@ def main():
     except Exception:
         pass
     _trace("main: before mainloop")
-    app.mainloop()
-    _trace("main: mainloop exited")
+    try:
+        app.mainloop()
+    finally:
+        _trace("main: mainloop exited")
+        # fold the WAL back into the single incidents.db file so cloud sync
+        # (Proton Drive etc.) never has to replicate -wal/-shm sidecars
+        try:
+            app.con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except Exception:
+            pass
+        try:
+            app.con.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
