@@ -6,14 +6,14 @@
 
 [Setup]
 AppName=Mexico Press Attacks Tracker
-AppVersion=2.1.0
+AppVersion=2.1.1
 AppPublisher=Jan-Albert Hootsen
 DefaultDirName={autopf}\MexicoPressTracker
 DefaultGroupName=Mexico Press Attacks Tracker
 SetupIconFile=C:\Tools\MexicoPressTracker\src\app_icon.ico
 UninstallDisplayIcon={app}\MexicoPressTracker.exe
 OutputDir=C:\Tools\MexicoPressTracker\installer_output
-OutputBaseFilename=MexicoPressTracker_Setup_v2.1.0
+OutputBaseFilename=MexicoPressTracker_Setup_v2.1.1
 Compression=lzma2/normal
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible

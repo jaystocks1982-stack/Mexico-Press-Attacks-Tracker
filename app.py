@@ -56,6 +56,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 import textwrap
 import threading
 import unicodedata
@@ -80,6 +81,17 @@ def _splash_text(msg):
             pass
 
 
+def _trace(msg):
+    """Env-gated startup trace (MPT_TRACE=1) to diagnose frozen launches."""
+    if os.environ.get("MPT_TRACE"):
+        try:
+            with open(os.path.join(tempfile.gettempdir(), "mpt_trace.log"), "a",
+                      encoding="utf-8") as fh:
+                fh.write("%.3f %s\n" % (time.time(), msg))
+        except Exception:
+            pass
+
+
 def _splash_close():
     """Dismiss the native splash right before the main window is shown."""
     if pyi_splash is not None:
@@ -89,7 +101,7 @@ def _splash_close():
             pass
 
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 
 
 # ---------------- Reference data (mirrors index.html) ----------------
@@ -272,11 +284,33 @@ os.environ["ARGOS_CHUNK_TYPE"] = "MINISBD"       # packaged MiniSBD onnx, no sta
 os.environ["ARGOS_COMPUTE_TYPE"] = "float32"     # stable under ARM64 emulation
 
 
+_MPL_LOCK = threading.Lock()
+
+
 def _load_mpl():
     """Import matplotlib + numpy lazily on first Overview use (not at startup)
-    and publish the names into module globals so the _draw_* helpers work."""
+    and publish the names into module globals so the _draw_* helpers work.
+    Returns True when matplotlib is ready. If another thread is currently
+    importing (holding the import lock), returns False immediately instead of
+    blocking - the caller must retry later, never wait on the lock, or the
+    Tk main thread freezes during startup."""
     if globals().get("_MPL_LOADED"):
-        return
+        return True
+    if globals().get("_MPL_LOADING"):
+        return False
+    with _MPL_LOCK:
+        if globals().get("_MPL_LOADED"):
+            return True
+        globals()["_MPL_LOADING"] = True
+        try:
+            return _load_mpl_locked()
+        finally:
+            globals()["_MPL_LOADING"] = False
+
+
+def _load_mpl_locked():
+    if globals().get("_MPL_LOADED"):
+        return True
     import matplotlib
     matplotlib.use("TkAgg")
     # fast Agg rasterization: simplify paths so the Mexico map / charts redraw
@@ -299,6 +333,7 @@ def _load_mpl():
                      mpatches=mpatches, mcolors=mcolors, mdates=mdates,
                      mticker=mticker, np=np, ScalarMappable=ScalarMappable)
     globals()["_MPL_LOADED"] = True
+    return True
 
 
 def journalist_id_for(name):
@@ -632,7 +667,7 @@ def merge_duplicate_journalists(con):
 
 
 def connect():
-    con = sqlite3.connect(get_db_path())
+    con = sqlite3.connect(get_db_path(), timeout=5)
     con.row_factory = sqlite3.Row
     # WAL + busy timeout so background translation-cache writes never hit
     # "database is locked"; foreign keys on for referential integrity.
@@ -1442,6 +1477,10 @@ UI_ES = {
     "Search name, outlet, place, notes...": "Buscar nombre, medio, lugar, notas...",
     "Clear": "Limpiar", "Edit selected": "Editar seleccionado", "Delete selected": "Eliminar seleccionado",
     "Open source link": "Abrir enlace fuente", "View Case File": "Ver expediente",
+    "Open Dossier": "Abrir expediente", "Delete Dossier": "Eliminar expediente",
+    "Delete dossier": "Eliminar expediente",
+    "Delete the dossier for %s? This cannot be undone.": "¿Eliminar el expediente de %s? Esta acción no se puede deshacer.",
+    "Delete dossier for %s AND all %d linked incident record(s)? This cannot be undone.": "¿Eliminar el expediente de %s Y los %d registro(s) de incidentes vinculados? Esta acción no se puede deshacer.",
     "Export JSON": "Exportar JSON", "Export CSV": "Exportar CSV", "Import JSON...": "Importar JSON...",
     "Load 3 sample records": "Cargar 3 registros de ejemplo",
     "No records yet - add one in the form or load samples.":
@@ -2437,12 +2476,15 @@ def build_gui():
                 self.on_open(rid)
 
         def _hover(self, rid, on):
-            """Subtle row hover highlight; restores the stripe color on leave."""
+            """Subtle row hover highlight; restores stripe/selection color on leave."""
             item = self.rows.get(rid)
             if not item:
                 return
             row, cells, _sep, _base = item
-            bg = cur(self.HOVER_T) if on else cur(row._mpt_bg)
+            if on:
+                bg = cur(self.HOVER_T)
+            else:
+                bg = cur(self.ROW_SEL if rid == self.selected else row._mpt_bg)
             try:
                 row.configure(bg=bg)
                 for cell, lbl in cells:
@@ -2485,7 +2527,8 @@ def build_gui():
                 if bold:
                     lbl.configure(cursor="hand2")
                 for w in (cell, lbl):
-                    w.bind("<Button-1>", lambda e, r=rid: self.open_journalist(r))
+                    w.bind("<Button-1>", lambda e, r=rid: self.select(r))
+                    w.bind("<Double-Button-1>", lambda e, r=rid: self.open_journalist(r))
                     w.bind("<MouseWheel>", self._wheel)
                     w.bind("<Enter>", lambda e, r=rid: self._hover(r, True))
                     w.bind("<Leave>", lambda e, r=rid: self._hover(r, False))
@@ -3534,10 +3577,10 @@ def build_gui():
 
         def __init__(self):
             super().__init__()
-            # stay hidden while the whole UI + initial data render: the user goes
-            # straight from the native splash to the fully painted window, with
-            # zero blank white flash (deiconify happens at the end of __init__)
-            self.withdraw()
+            # NOTE: do NOT withdraw()/deiconify() here - calling update_idletasks()
+            # on a withdrawn window re-enters CTkScrollbar._draw and segfaults in
+            # ctk_canvas.coords. The window maps normally; the native splash is
+            # closed in main() after build_gui() + update_idletasks().
             self.configure(fg_color=PAGE_BG)
             apply_icon(self)
             self.title("Mexico Press Attacks Tracker")
@@ -3583,12 +3626,6 @@ def build_gui():
             _splash_text("Rendering interface...")
             self.refresh()
             self.relang_ui()   # apply the persisted EN|ES language to all labels/combos
-            # full UI + initial records are built: paint once, then close the
-            # native splash and reveal the finished window on the same tick
-            self.update_idletasks()
-            _splash_close()
-            self.deiconify()
-            self.lift()
             # open maximized by default
             try:
                 self.state("zoomed")
@@ -3650,6 +3687,12 @@ def build_gui():
 
         def _safe_ensure_overview(self):
             try:
+                if not globals().get("_MPL_LOADED"):
+                    # matplotlib is still importing in the background daemon
+                    # thread - reschedule instead of blocking the Tk main thread
+                    # on the import lock (that froze startup)
+                    self.after(500, self._safe_ensure_overview)
+                    return
                 self._ensure_overview()
             except Exception:
                 pass
@@ -4222,7 +4265,9 @@ def build_gui():
             startup fast) and create the 7 figures, canvases and toolbars."""
             if getattr(self, "_ov_ready", False):
                 return
-            _load_mpl()
+            if not _load_mpl():
+                self.after(500, self._safe_ensure_overview)
+                return
             ch = THEME["chart"]
             for name, page in self.ov_tabs._pages.items():
                 fig = Figure(figsize=(8, 5), dpi=100)
@@ -4255,7 +4300,10 @@ def build_gui():
                     canvas.mpl_connect("motion_notify_event", self._packed_on_hover)
                     canvas.mpl_connect("button_press_event", self._packed_on_hover)
             self._ov_ready = True
-            self.refresh_overview()
+            # never draw the 10 charts synchronously here (it freezes the main
+            # thread at startup, e.g. the map's 381 polygons) - render lazily
+            # on the first Overview tab visit via _on_main_tab
+            self._dirty_overview = True
 
         def _style_lang_btns(self):
             for code, b in self.lang_btns.items():
@@ -4280,12 +4328,93 @@ def build_gui():
             self.small += [self.jq]
             self.j_sort_key = None
             self.j_sort_asc = True   # default: name ascending
+            self.selected_journalist_id = None
             self.jtable = JournalistTable(tab, on_open=self.open_case_file_by_id,
-                                          on_header=self.on_journalist_header)
+                                          on_header=self.on_journalist_header,
+                                          on_select=self._on_journalist_select)
             self.jtable.pack(fill="both", expand=True)
+            # action bar under the directory (matches the Records bottom bar)
+            jbtns = ctk.CTkFrame(tab, fg_color="transparent")
+            jbtns.pack(fill="x", pady=8)
+            self.j_open_btn = make_secondary_btn(jbtns, ui_s("Open Dossier"), height=34,
+                                                 command=self.open_selected_dossier)
+            self.j_open_btn.pack(side="left", padx=(0, 6))
+            self.j_del_btn = ctk.CTkButton(jbtns, text=ui_s("Delete Dossier"), height=34,
+                                           corner_radius=18, font=FONT_UI_B,
+                                           fg_color=("#FBE9EE", "#3A1520"),
+                                           hover_color=("#F8D7E0", "#4A1A28"),
+                                           text_color=("#B8294B", "#FF8A9A"),
+                                           border_width=1,
+                                           border_color=("#E5B4C2", "#7A2438"),
+                                           state="disabled",
+                                           command=self.delete_selected_dossier)
+            self.j_del_btn._mpt_role = "secondary"
+            self.j_del_btn.pack(side="left", padx=(0, 6))
             self.j_empty = ctk.CTkLabel(tab, text=ui_s("No journalist profiles yet."),
                                         text_color=T2("muted"))
             self.j_empty._mpt_role = "muted"
+
+        def _on_journalist_select(self, jid):
+            self.selected_journalist_id = jid
+            self._update_journalist_buttons()
+
+        def _update_journalist_buttons(self):
+            on = bool(getattr(self, "selected_journalist_id", None))
+            for b in (getattr(self, "j_open_btn", None), getattr(self, "j_del_btn", None)):
+                if b is not None and b.winfo_exists():
+                    b.configure(state="normal" if on else "disabled")
+
+        def open_selected_dossier(self):
+            jid = getattr(self, "selected_journalist_id", None)
+            if jid:
+                self.open_case_file_by_id(jid)
+
+        def delete_selected_dossier(self):
+            """Delete a journalist dossier; linked incidents are counted and,
+            with an explicit warning, removed in the same transaction."""
+            jid = getattr(self, "selected_journalist_id", None)
+            if not jid:
+                return
+            row = self.con.execute("SELECT * FROM journalists WHERE id=?", (jid,)).fetchone()
+            if row is None:
+                self.selected_journalist_id = None
+                self._update_journalist_buttons()
+                return
+            name = row["name"] or jid
+            n = self.con.execute(
+                "SELECT COUNT(*) c FROM incidents WHERE journalist_id=? "
+                "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?)",
+                (jid, name)).fetchone()["c"]
+            if n == 0:
+                msg = ui_s("Delete the dossier for %s? This cannot be undone.") % name
+            else:
+                msg = ui_s("Delete dossier for %s AND all %d linked incident record(s)? "
+                           "This cannot be undone.") % (name, n)
+            if not messagebox.askyesno(ui_s("Delete dossier"), msg):
+                return
+            try:
+                self.con.execute("BEGIN")
+                self.con.execute(
+                    "DELETE FROM incidents WHERE journalist_id=? "
+                    "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?)", (jid, name))
+                self.con.execute("DELETE FROM journalist_articles WHERE journalist_id=?", (jid,))
+                self.con.execute("DELETE FROM journalists WHERE id=?", (jid,))
+                self.con.commit()
+            except Exception as exc:
+                self.con.rollback()
+                messagebox.showerror(ui_s("Delete dossier"), str(exc))
+                return
+            cfw = self.case_windows.pop(jid, None)
+            if cfw is not None:
+                try:
+                    cfw.destroy()
+                except Exception:
+                    pass
+            self.selected_journalist_id = None
+            if getattr(self, "jtable", None) is not None:
+                self.jtable.selected = None
+            self.refresh()   # directory, records feed/table, KPI counters, overview dirty
+            self._update_journalist_buttons()
 
         def on_journalist_header(self, key):
             """Click a column header: sort ascending; click again: descending."""
@@ -4332,6 +4461,10 @@ def build_gui():
             for j in rows:
                 jt.add_row(j)
             jt._on_canvas_resize()
+            if getattr(self, "selected_journalist_id", None) not in jt.rows:
+                self.selected_journalist_id = None
+                jt.selected = None
+            self._update_journalist_buttons()
             # re-anchor the directory at the top after every reload/search change
             try:
                 jt.canvas.configure(scrollregion=jt.canvas.bbox("all"))
@@ -5674,9 +5807,13 @@ def build_gui():
                     nlbl._mpt_role = "soft"
                     nlbl._mpt_keep_font = True
                     nlbl.pack(anchor="w", fill="x", padx=14, pady=(8, 10))
-                    card.bind("<Configure>",
-                              lambda e, _l=nlbl: _l.configure(wraplength=max(360, e.width - 215)),
-                              add="+")
+                    def _wrap(e, _l=nlbl):
+                        w = max(360, e.width - 215)
+                        if abs(w - getattr(_l, "_mpt_wrap", -1)) < 8:
+                            return   # sub-pixel change: no re-wrap, no Configure loop
+                        _l._mpt_wrap = w
+                        _l.configure(wraplength=w)
+                    card.bind("<Configure>", _wrap, add="+")
                     # same EN/ES translation helper + SQLite cache as the dossier
                     self._app_narr_set(nlbl, short, "incidents", r["id"], "notes")
                 ctk.CTkFrame(card, fg_color=T2("border"), height=1).pack(fill="x", padx=14, pady=(2, 0))
@@ -5985,8 +6122,17 @@ def main():
             with open(os.path.join(os.path.dirname(sys.executable), "db_created.txt"), "w", encoding="utf-8") as fh:
                 fh.write(get_db_path() + "\n")
         return
+    _trace("main: start")
+    if os.environ.get("MPT_TRACE"):
+        try:
+            import faulthandler
+            faulthandler.enable()
+            faulthandler.dump_traceback_later(8, repeat=True)
+        except Exception:
+            pass
     _splash_text("Loading database...")
     app = build_gui()
+    _trace("main: build_gui done")
     _splash_text("Ready")
     # keep the native splash up until the main window is actually mapped on screen
     try:
@@ -5999,7 +6145,9 @@ def main():
         app.iconbitmap(asset_path("app_icon.ico"))
     except Exception:
         pass
+    _trace("main: before mainloop")
     app.mainloop()
+    _trace("main: mainloop exited")
 
 
 if __name__ == "__main__":

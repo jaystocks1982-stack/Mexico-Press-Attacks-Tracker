@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.1.1 — 2026-12-18
+
+Startup stability and Journalists-directory workflow release.
+
+### Stability
+- Fixed a startup freeze in the frozen exe: the Tk main thread no longer blocks on the matplotlib import lock (background preload now reports "loading" and the UI reschedules instead of waiting); removed the `withdraw()`/`update_idletasks()` pattern that could segfault inside `ctk_canvas.coords`.
+- Overview charts render lazily on first tab visit (no synchronous 10-chart draw at startup); card-feed `<Configure>` wrap handler guarded against resize loops; `sqlite3.connect(timeout=5)`.
+- PerMonitorV2 DPI manifest embedded in the exe (no splash jump on high-DPI).
+
+### Features
+- Journalists (Periodistas) directory: single-row selection (same highlight as Records Table View, double-click still opens the dossier) plus an action bar with **Open Dossier** / **Delete Dossier** (Abrir/Eliminar expediente). Deletion counts linked incidents, warns explicitly, and removes incidents + linked articles + the dossier in one transaction, then refreshes all views and KPI counters.
+
+
 ## v2.1.0 — 2026-12-06
 
 Editorial typography overhaul, full-width layouts, modal workflows, and Overview chart fixes.
