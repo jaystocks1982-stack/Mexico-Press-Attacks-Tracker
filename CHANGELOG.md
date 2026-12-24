@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.2.1 — 2026-12-24
+
+### Fixes
+- **NumPy DLL bundling hardening:** `build_exe.bat` now passes `--collect-all numpy` (guarantees OpenBLAS `numpy.libs` DLLs + `_multiarray_umath` are bundled) and purges stray foreign-arch binaries (`*-win_arm64.pyd/.dll`) from `dist` before flattening, so the shipped `_internal` contains only the x64 cp313 binaries. This prevents `ImportError: DLL load failed while importing _multiarray_umath` on end-user machines. Verified: frozen exe selftest 85/85 incl. matplotlib PNG render, run from a bare folder copy (exe + `_internal` only).
+
+
 ## v2.2.0 — 2026-12-24
 
 ### Features

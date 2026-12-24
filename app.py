@@ -186,7 +186,7 @@ def _splash_close():
             pass
 
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 
 # ---------------- Reference data (mirrors index.html) ----------------
@@ -2147,7 +2147,7 @@ def run_selftest():
         check("overview chart pipeline renders PNG", False)
     # update-checker semver comparison (stdlib only, no network in selftest)
     check("update checker semver compare",
-          _ver_tuple("v2.2.0") == (2, 2, 0) and _ver_tuple(APP_VERSION) == (2, 2, 0)
+          _ver_tuple("v2.2.1") == (2, 2, 1) and _ver_tuple(APP_VERSION) == (2, 2, 1)
           and _ver_tuple("v2.2.0") > _ver_tuple("v2.1.2") and _ver_tuple("v2.1.10") > _ver_tuple("v2.1.9")
           and _ver_tuple("v2.1.1") < _ver_tuple("v2.1.2") and _ver_tuple("garbage") == (0, 0, 0))
     # --- Phase 3 sync: schema columns, soft delete, LWW merge (mocked REST) ---

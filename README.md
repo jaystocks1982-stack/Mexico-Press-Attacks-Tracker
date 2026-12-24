@@ -39,7 +39,7 @@ Aplicación de escritorio local y privada para documentar ataques contra periodi
 
 Download the latest installer from **GitHub Releases**:
 
-👉 `MexicoPressTracker_Setup_v2.2.0.exe`
+👉 `MexicoPressTracker_Setup_v2.2.1.exe`
 
 Run it and follow the prompts. It installs per-user (no admin rights needed) and creates a Start Menu / optional Desktop shortcut. Your data (`incidents.db`, `photos/`) is stored in `%LOCALAPPDATA%\MexicoPressTracker`.
 
