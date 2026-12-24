@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.2.0 — 2026-12-24
+
+### Features
+- **Phase 3: two-way Supabase sync.** New stdlib-only `sync_engine.py` (urllib, zero new bundled deps) authenticates via Supabase Auth email/password (JWT, required by strict RLS) and syncs all four tables (`journalists`, `incidents`, `journalist_articles`, `translation_cache`) last-write-wins on `updated_at`, with a `last_sync_at` watermark in a local `sync_meta` table. Soft-delete tombstones (`deleted_at`) propagate both ways; local hard deletes are gone — the UI filters `deleted_at IS NULL` everywhere and every write bumps `updated_at`.
+- **Sync UI:** Sync button + ⚙ settings gear in the top toolbar (cleaned-up, no more status-label overlap), hover tooltip with the last sync time, and a `SyncSettingsDialog` (credentials stored in gitignored `sync_config.json` next to the DB, chmod 600, test-connection button, short local-time last-sync readout, "Auto-sync on startup" checkbox). Manual sync runs on a background thread with a `Pushed X, pulled Y` summary.
+- **Silent startup auto-sync:** ~2s after launch, if credentials exist and the checkbox is on, a background sync runs with no popups — offline failures are silent. Selftest grew to 85 checks (soft delete, tombstones, LWW push/pull/conflict, mocked REST).
+- `supabase_schema.sql`: `set_updated_at()` trigger now respects an explicitly provided `updated_at` so desktop LWW timestamps survive merge-duplicates upserts (re-run in Supabase).
+
+
 ## v2.1.2 — 2026-12-22
 
 ### Features
