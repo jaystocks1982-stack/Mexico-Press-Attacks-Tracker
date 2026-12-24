@@ -34,3 +34,5 @@ venv/
 # ---- OS / editor ----
 Thumbs.db
 .DS_Store
+sync_config.json
+sync_config.json.tmp

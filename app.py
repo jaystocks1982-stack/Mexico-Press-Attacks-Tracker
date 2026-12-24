@@ -62,7 +62,34 @@ import threading
 import unicodedata
 import uuid
 import webbrowser
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+
+import sync_engine   # Phase 3 two-way cloud sync (stdlib-only, bundled by PyInstaller)
+
+
+def now_iso():
+    """ISO-8601 UTC timestamp with milliseconds (sync watermark format)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def fmt_sync_ts(v):
+    """Short readable LOCAL time for a sync watermark, e.g. '2026-12-24 13:21'
+    (instead of the raw ISO-8601 UTC string with fractional seconds)."""
+    if not v:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return str(v)
+
+
+def soft_delete(con, table, where, params=()):
+    """Phase 3: tombstone instead of hard delete so deletions propagate via sync."""
+    now = now_iso()
+    con.execute("UPDATE %s SET deleted_at=?, updated_at=? WHERE %s" % (table, where),
+                (now, now, *params))
+    con.commit()
 
 # Native PyInstaller splash screen: only importable inside the frozen build
 # (compiled with --splash assets/splash.png); None when running from source.
@@ -553,6 +580,21 @@ def migrate(con):
     for col in ("title_en", "title_es"):
         if col not in acols:
             con.execute(f"ALTER TABLE journalist_articles ADD COLUMN {col} TEXT DEFAULT NULL")
+    # --- Phase 3 sync metadata: updated_at / deleted_at on every synced table ---
+    for tbl in ("incidents", "journalists", "journalist_articles", "translation_cache"):
+        tcols = {r[1] for r in con.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        if "updated_at" not in tcols:
+            con.execute(f"ALTER TABLE {tbl} ADD COLUMN updated_at TEXT DEFAULT NULL")
+        if "deleted_at" not in tcols:
+            con.execute(f"ALTER TABLE {tbl} ADD COLUMN deleted_at TEXT DEFAULT NULL")
+    # backfill updated_at for legacy rows (idempotent: only NULL rows are touched)
+    _now = now_iso()
+    con.execute("UPDATE incidents SET updated_at=COALESCE(updatedAt, createdAt, ?) WHERE updated_at IS NULL", (_now,))
+    con.execute("UPDATE journalists SET updated_at=? WHERE updated_at IS NULL", (_now,))
+    con.execute("UPDATE journalist_articles SET updated_at=COALESCE(date_added, ?) WHERE updated_at IS NULL", (_now,))
+    con.execute("UPDATE translation_cache SET updated_at=? WHERE updated_at IS NULL", (_now,))
+    # sync watermark table (last_sync_at) - local only, never pushed
+    con.execute("CREATE TABLE IF NOT EXISTS sync_meta (k TEXT PRIMARY KEY, v TEXT)")
     # --- entity linking ---
     # 1) legacy databases enforced UNIQUE(name) on journalists; rebuild the table
     #    without it so two different journalists with the same name never merge.
@@ -645,7 +687,8 @@ def merge_duplicate_journalists(con):
     are repointed to the survivor and the shell rows are deleted. A timestamped
     backup is written to backups\\ first, but only when duplicates actually
     exist. Returns the number of removed duplicate rows."""
-    rows = [dict(r) for r in con.execute("SELECT rowid AS _rid, * FROM journalists").fetchall()]
+    rows = [dict(r) for r in con.execute(
+        "SELECT rowid AS _rid, * FROM journalists WHERE deleted_at IS NULL").fetchall()]
     if len(rows) < 2:
         return 0
     by_name = {}
@@ -714,24 +757,27 @@ def merge_duplicate_journalists(con):
                       "gender", "vulnerable_group"):
                 if not (s.get(k) or "").strip() and (dup.get(k) or "").strip():
                     s[k] = dup[k]
-            con.execute("UPDATE incidents SET journalist_id=? WHERE journalist_id=?",
-                        (survivor["id"], dup["id"]))
-            con.execute("UPDATE journalist_articles SET journalist_id=? WHERE journalist_id=?",
-                        (survivor["id"], dup["id"]))
+            _now = now_iso()
+            con.execute("UPDATE incidents SET journalist_id=?, updated_at=? WHERE journalist_id=?",
+                        (survivor["id"], _now, dup["id"]))
+            con.execute("UPDATE journalist_articles SET journalist_id=?, updated_at=? WHERE journalist_id=?",
+                        (survivor["id"], _now, dup["id"]))
             # legacy unlinked incidents matching the duplicate's name -> survivor
-            con.execute("UPDATE incidents SET journalist_id=? "
+            con.execute("UPDATE incidents SET journalist_id=?, updated_at=? "
                         "WHERE (journalist_id IS NULL OR journalist_id='') AND victim=?",
-                        (survivor["id"], dup.get("name") or ""))
-            con.execute("DELETE FROM journalists WHERE id=?", (dup["id"],))
+                        (survivor["id"], _now, dup.get("name") or ""))
+            # tombstone the duplicate dossier (soft delete so the merge propagates via sync)
+            con.execute("UPDATE journalists SET deleted_at=?, updated_at=? WHERE id=?",
+                        (_now, _now, dup["id"]))
             removed += 1
         con.execute(
             "UPDATE journalists SET age=?,city=?,state=?,outlet=?,role_title=?,beat=?,bio=?,"
-            "photo_filename=?,cpj_documented=?,carta_entry=?,carta_id=?,gender=?,vulnerable_group=? "
+            "photo_filename=?,cpj_documented=?,carta_entry=?,carta_id=?,gender=?,vulnerable_group=?,updated_at=? "
             "WHERE id=?",
             tuple(s.get(k, "") for k in ("age", "city", "state", "outlet", "role_title", "beat",
                                          "bio", "photo_filename", "cpj_documented", "carta_entry",
                                          "carta_id", "gender", "vulnerable_group"))
-            + (survivor["id"],))
+            + (now_iso(), survivor["id"]))
     con.commit()
     return removed
 
@@ -759,12 +805,12 @@ def jrow_to_dict(r):
 
 
 def get_journalist(con, jid):
-    r = con.execute("SELECT * FROM journalists WHERE id=?", (jid,)).fetchone()
+    r = con.execute("SELECT * FROM journalists WHERE id=? AND deleted_at IS NULL", (jid,)).fetchone()
     return jrow_to_dict(r) if r else None
 
 
 def get_journalist_by_name(con, name):
-    r = con.execute("SELECT * FROM journalists WHERE name=?", (name,)).fetchone()
+    r = con.execute("SELECT * FROM journalists WHERE name=? AND deleted_at IS NULL", (name,)).fetchone()
     return jrow_to_dict(r) if r else None
 
 
@@ -774,9 +820,9 @@ def upsert_journalist(con, rec):
         _drop_cached_translations(con, old["bio"])
     con.execute(
         "INSERT OR REPLACE INTO journalists (id,name,age,city,state,outlet,role_title,beat,bio,"
-        "photo_filename,cpj_documented,carta_entry,carta_id,gender,vulnerable_group) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        tuple(rec.get(c, "") for c in JOURNALIST_COLUMNS))
+        "photo_filename,cpj_documented,carta_entry,carta_id,gender,vulnerable_group,updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        tuple(rec.get(c, "") for c in JOURNALIST_COLUMNS) + (now_iso(),))
     con.commit()
 
 
@@ -784,8 +830,8 @@ def ensure_journalist_for_incident(con, victim, outlet, state):
     if not victim:
         return
     con.execute(
-        "INSERT OR IGNORE INTO journalists (id, name, outlet, state, cpj_documented) VALUES (?,?,?,?,?)",
-        (journalist_id_for(victim), victim, outlet or "", state or "", "No"))
+        "INSERT OR IGNORE INTO journalists (id, name, outlet, state, cpj_documented, updated_at) VALUES (?,?,?,?,?,?)",
+        (journalist_id_for(victim), victim, outlet or "", state or "", "No", now_iso()))
     con.commit()
 
 
@@ -794,8 +840,8 @@ def create_journalist(con, name, outlet="", state=""):
     the deterministic name-based id, so same-name journalists never merge)."""
     jid = "j-" + uuid.uuid4().hex[:16]
     con.execute(
-        "INSERT INTO journalists (id, name, outlet, state, cpj_documented) VALUES (?,?,?,?,?)",
-        (jid, name, outlet or "", state or "", "No"))
+        "INSERT INTO journalists (id, name, outlet, state, cpj_documented, updated_at) VALUES (?,?,?,?,?,?)",
+        (jid, name, outlet or "", state or "", "No", now_iso()))
     con.commit()
     return jid
 
@@ -806,11 +852,11 @@ def search_journalists(con, q, limit=6):
     if not qn:
         return []
     out = []
-    for r in con.execute("SELECT * FROM journalists").fetchall():
+    for r in con.execute("SELECT * FROM journalists WHERE deleted_at IS NULL").fetchall():
         if qn in _norm(r["name"] or ""):
             cnt = con.execute(
-                "SELECT COUNT(*) c FROM incidents WHERE journalist_id=? "
-                "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?)",
+                "SELECT COUNT(*) c FROM incidents WHERE deleted_at IS NULL AND (journalist_id=? "
+                "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?))",
                 (r["id"], r["name"])).fetchone()["c"]
             out.append((dict(r), cnt))
     out.sort(key=lambda t: (-t[1], (t[0].get("name") or "").lower()))
@@ -821,8 +867,8 @@ def incidents_for_journalist_id(con, jid):
     """Incidents linked to a journalist by id, plus legacy name-matched rows.
     Most recent incident first (date DESC, id DESC as deterministic tie-break)."""
     return [row_to_dict(r) for r in con.execute(
-        "SELECT * FROM incidents WHERE journalist_id=? OR "
-        "((journalist_id IS NULL OR journalist_id='') AND victim=(SELECT name FROM journalists WHERE id=?)) "
+        "SELECT * FROM incidents WHERE deleted_at IS NULL AND (journalist_id=? OR "
+        "((journalist_id IS NULL OR journalist_id='') AND victim=(SELECT name FROM journalists WHERE id=?))) "
         "ORDER BY date DESC, id DESC", (jid, jid)).fetchall()]
 
 
@@ -831,21 +877,22 @@ def incidents_for_journalist(con, name):
     if j:
         return incidents_for_journalist_id(con, j["id"])
     return [row_to_dict(r) for r in con.execute(
-        "SELECT * FROM incidents WHERE victim=? ORDER BY date DESC, id DESC", (name,)).fetchall()]
+        "SELECT * FROM incidents WHERE deleted_at IS NULL AND victim=? ORDER BY date DESC, id DESC",
+        (name,)).fetchall()]
 
 
 def list_articles(con, jid):
     return [dict(r) for r in con.execute(
-        "SELECT * FROM journalist_articles WHERE journalist_id=? ORDER BY date_added DESC",
+        "SELECT * FROM journalist_articles WHERE deleted_at IS NULL AND journalist_id=? ORDER BY date_added DESC",
         (jid,)).fetchall()]
 
 
 def add_article(con, jid, url, outlet_name, article_title):
     aid = new_id()
     con.execute(
-        "INSERT INTO journalist_articles (id,journalist_id,url,outlet_name,article_title,date_added) "
-        "VALUES (?,?,?,?,?,?)",
-        (aid, jid, url, outlet_name, article_title, datetime.now().isoformat()))
+        "INSERT INTO journalist_articles (id,journalist_id,url,outlet_name,article_title,date_added,updated_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (aid, jid, url, outlet_name, article_title, datetime.now().isoformat(), now_iso()))
     con.commit()
     return aid
 
@@ -854,14 +901,13 @@ def update_article(con, aid, url, outlet_name, article_title):
     old = con.execute("SELECT article_title FROM journalist_articles WHERE id=?", (aid,)).fetchone()
     if old:
         _drop_cached_translations(con, old["article_title"])
-    con.execute("UPDATE journalist_articles SET url=?, outlet_name=?, article_title=? WHERE id=?",
-                (url, outlet_name, article_title, aid))
+    con.execute("UPDATE journalist_articles SET url=?, outlet_name=?, article_title=?, updated_at=? WHERE id=?",
+                (url, outlet_name, article_title, now_iso(), aid))
     con.commit()
 
 
 def delete_article(con, aid):
-    con.execute("DELETE FROM journalist_articles WHERE id=?", (aid,))
-    con.commit()
+    soft_delete(con, "journalist_articles", "id=?", (aid,))
 
 
 def _is_safe_web_url(url, allow_file=False):
@@ -1066,11 +1112,11 @@ def row_to_dict(r):
 
 def all_records(con):
     return [row_to_dict(r) for r in
-            con.execute("SELECT * FROM incidents ORDER BY date DESC, createdAt DESC").fetchall()]
+            con.execute("SELECT * FROM incidents WHERE deleted_at IS NULL ORDER BY date DESC, createdAt DESC").fetchall()]
 
 
 def list_records(con, search="", year="", state="", type_=""):
-    sql = "SELECT * FROM incidents WHERE 1=1"
+    sql = "SELECT * FROM incidents WHERE deleted_at IS NULL"
     params = []
     if year:
         sql += " AND substr(date,1,4)=?"
@@ -1095,11 +1141,13 @@ def _text_hash(text):
 
 
 def _drop_cached_translations(con, *texts):
-    """Invalidate generic cache rows for source texts that were just edited."""
+    """Invalidate generic cache rows for source texts that were just edited.
+    Soft delete (tombstone) so the invalidation propagates through cloud sync."""
     hashes = [_text_hash(t) for t in texts if t]
     if hashes:
-        con.execute("DELETE FROM translation_cache WHERE source_hash IN (%s)"
-                    % ",".join("?" * len(hashes)), hashes)
+        now = now_iso()
+        con.execute("UPDATE translation_cache SET deleted_at=?, updated_at=? WHERE source_hash IN (%s)"
+                    % ",".join("?" * len(hashes)), (now, now, *hashes))
 
 
 def upsert(con, rec):
@@ -1111,22 +1159,22 @@ def upsert(con, rec):
         """INSERT OR REPLACE INTO incidents
            (id,date,state,municipality,victim,outlet,role,type,perpetrator,
             perpetratorDetail,status,source,notes,createdAt,updatedAt,
-            cpj_documented,carta_id,target_type,gender,gender_violence,vulnerable_group)
+            cpj_documented,carta_id,target_type,gender,gender_violence,vulnerable_group,updated_at)
            VALUES (:id,:date,:state,:municipality,:victim,:outlet,:role,:type,
             :perpetrator,:perpetratorDetail,:status,:source,:notes,:createdAt,:updatedAt,
-            :cpj_documented,:carta_id,:target_type,:gender,:gender_violence,:vulnerable_group)""",
-        {c: rec.get(c, "") for c in COLUMNS})
+            :cpj_documented,:carta_id,:target_type,:gender,:gender_violence,:vulnerable_group,:updated_at)""",
+        {**{c: rec.get(c, "") for c in COLUMNS}, "updated_at": now_iso()})
     con.commit()
 
 
 def delete_record(con, rid):
-    con.execute("DELETE FROM incidents WHERE id=?", (rid,))
-    con.commit()
+    soft_delete(con, "incidents", "id=?", (rid,))
 
 
 def distinct_years(con):
     return [r[0] for r in con.execute(
-        "SELECT DISTINCT substr(date,1,4) AS y FROM incidents WHERE y IS NOT NULL AND y<>'' ORDER BY y DESC"
+        "SELECT DISTINCT substr(date,1,4) AS y FROM incidents WHERE deleted_at IS NULL "
+        "AND y IS NOT NULL AND y<>'' ORDER BY y DESC"
     ).fetchall()]
 
 
@@ -1173,7 +1221,7 @@ def import_records(con, data):
     rows = data if isinstance(data, list) else data.get("records")
     if not isinstance(rows, list):
         raise ValueError("No records found in file")
-    existing = {r[0] for r in con.execute("SELECT id FROM incidents").fetchall()}
+    existing = {r[0] for r in con.execute("SELECT id FROM incidents WHERE deleted_at IS NULL").fetchall()}
     added = updated = 0
     for rec in rows:
         rec = {c: rec.get(c, "") for c in COLUMNS}
@@ -1558,6 +1606,19 @@ UI_ES = {
     "Clear": "Limpiar", "Edit selected": "Editar seleccionado", "Delete selected": "Eliminar seleccionado",
     "Open source link": "Abrir enlace fuente", "View Case File": "Ver expediente",
     "Update available: %s is ready.": "Actualización disponible: %s lista.",
+    "Sync": "Sincronizar", "Sync settings": "Ajustes de sincronización",
+    "Not synced yet": "Aún no sincronizado", "Last sync: %s": "Últ. sincronización: %s",
+    "Syncing...": "Sincronizando...", "Sync failed": "Error de sincronización",
+    "Sync complete": "Sincronización completada",
+    "Pushed %d, pulled %d.": "Enviados %d, recibidos %d.",
+    "Supabase URL": "URL de Supabase", "Anon key": "Clave anónima",
+    "Email": "Correo electrónico", "Password": "Contraseña",
+    "Save credentials": "Guardar credenciales",
+    "Credentials saved to sync_config.json (never committed to git).":
+        "Credenciales guardadas en sync_config.json (nunca se suben a git).",
+    "Test connection": "Probar conexión",
+    "Connected as %s": "Conectado como %s",
+    "Auto-sync on startup": "Sincronización automática al iniciar",
     "Download Update": "Descargar actualización", "Dismiss": "Descartar",
     "Check for Updates": "Buscar actualizaciones",
     "You are up to date (%s).": "Ya tienes la versión más reciente (%s).",
@@ -1791,7 +1852,7 @@ def _load_argos():
 
 
 def cache_get(con, text, target):
-    row = con.execute("SELECT translated_text FROM translation_cache WHERE source_hash=? AND target_lang=?",
+    row = con.execute("SELECT translated_text FROM translation_cache WHERE deleted_at IS NULL AND source_hash=? AND target_lang=?",
                       (_text_hash(text), target)).fetchone()
     return row["translated_text"] if row else None
 
@@ -2089,6 +2150,70 @@ def run_selftest():
           _ver_tuple("v2.1.2") == (2, 1, 2) and _ver_tuple(APP_VERSION) == (2, 1, 2)
           and _ver_tuple("v2.2.0") > _ver_tuple("v2.1.2") and _ver_tuple("v2.1.10") > _ver_tuple("v2.1.9")
           and _ver_tuple("v2.1.1") < _ver_tuple("v2.1.2") and _ver_tuple("garbage") == (0, 0, 0))
+    # --- Phase 3 sync: schema columns, soft delete, LWW merge (mocked REST) ---
+    icols = {r[1] for r in con.execute("PRAGMA table_info(incidents)").fetchall()}
+    check("sync cols on incidents", {"updated_at", "deleted_at"} <= icols)
+    check("sync_meta table exists",
+          "sync_meta" in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()})
+    n_before = len(all_records(con))
+    delete_record(con, rows[0]["id"]) if rows else None
+    check("soft delete hides row from all_records", len(all_records(con)) == n_before - 1 if rows else True)
+    check("tombstone row still physically present",
+          con.execute("SELECT deleted_at FROM incidents WHERE id=?", (rows[0]["id"],)).fetchone()["deleted_at"] is not None
+          if rows else True)
+    check("sync ts compare", sync_engine.is_newer("2026-01-02T00:00:00.000Z", "2026-01-01T00:00:00.000Z")
+          and not sync_engine.is_newer("2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z"))
+    # LWW merge with a mocked REST layer (no network in selftest)
+    _fake_remote = {"incidents": []}
+    _pushed = []
+    _orig_sel, _orig_up = sync_engine.rest_select_all, sync_engine.rest_upsert
+    sync_engine.rest_select_all = lambda cfg, token, table, since=None: list(_fake_remote.get(table, []))
+    sync_engine.rest_upsert = lambda cfg, token, table, rws: _pushed.extend((table, r) for r in rws)
+    try:
+        cfg = {"SUPABASE_URL": "https://fake", "SUPABASE_ANON_KEY": "k",
+               "SUPABASE_EMAIL": "e", "SUPABASE_PASSWORD": "p"}
+        # local-only row -> pushed
+        con.execute("INSERT OR REPLACE INTO incidents (id,date,state,victim,type,updated_at,deleted_at) "
+                    "VALUES ('sync-local','2024-01-01','Sinaloa','Local Only','Killing','2026-01-05T00:00:00.000Z',NULL)")
+        # remote-only row -> pulled
+        _fake_remote["incidents"] = [{"id": "sync-remote", "date": "2024-02-02", "state": "Guerrero",
+                                     "victim": "Remote Only", "type": "Threat / intimidation",
+                                     "updated_at": "2026-01-06T00:00:00.000Z", "deleted_at": None}]
+        r = sync_engine.sync_table(con, cfg, "tok", "incidents", None)
+        pulled_ids = {row[0] for row in con.execute("SELECT id FROM incidents WHERE id LIKE 'sync-%'").fetchall()}
+        check("sync pushes local-only row", ("incidents",) and any(p[1]["id"] == "sync-local" for p in _pushed))
+        check("sync pulls remote-only row", "sync-remote" in pulled_ids and r["pulled"] >= 1)
+        # conflict: remote newer wins
+        con.execute("UPDATE incidents SET victim='Local Edit', updated_at='2026-01-05T00:00:00.000Z' WHERE id='sync-remote'")
+        _fake_remote["incidents"] = [{"id": "sync-remote", "date": "2024-02-02", "state": "Guerrero",
+                                     "victim": "Remote Edit", "type": "Threat / intimidation",
+                                     "updated_at": "2026-01-07T00:00:00.000Z", "deleted_at": None}]
+        _pushed.clear()
+        sync_engine.sync_table(con, cfg, "tok", "incidents", None)
+        v = con.execute("SELECT victim FROM incidents WHERE id='sync-remote'").fetchone()["victim"]
+        check("sync LWW remote-newer wins", v == "Remote Edit" and not any(p[1]["id"] == "sync-remote" for p in _pushed))
+        # conflict: local newer wins -> pushed
+        con.execute("UPDATE incidents SET victim='Local Edit 2', updated_at='2026-01-08T00:00:00.000Z' WHERE id='sync-remote'")
+        _fake_remote["incidents"] = [{"id": "sync-remote", "date": "2024-02-02", "state": "Guerrero",
+                                     "victim": "Remote Edit", "type": "Threat / intimidation",
+                                     "updated_at": "2026-01-07T00:00:00.000Z", "deleted_at": None}]
+        _pushed.clear()
+        sync_engine.sync_table(con, cfg, "tok", "incidents", None)
+        v = con.execute("SELECT victim FROM incidents WHERE id='sync-remote'").fetchone()["victim"]
+        check("sync LWW local-newer pushed", v == "Local Edit 2" and any(p[1]["id"] == "sync-remote" for p in _pushed))
+        # tombstone round-trips: remote delete propagates locally
+        _fake_remote["incidents"] = [{"id": "sync-remote", "date": "2024-02-02", "state": "Guerrero",
+                                     "victim": "Remote Edit", "type": "Threat / intimidation",
+                                     "updated_at": "2026-01-09T00:00:00.000Z",
+                                     "deleted_at": "2026-01-09T00:00:00.000Z"}]
+        sync_engine.sync_table(con, cfg, "tok", "incidents", None)
+        check("sync tombstone propagates", con.execute(
+            "SELECT deleted_at FROM incidents WHERE id='sync-remote'").fetchone()["deleted_at"] is not None
+            and "sync-remote" not in {r["id"] for r in all_records(con)})
+    finally:
+        sync_engine.rest_select_all, sync_engine.rest_upsert = _orig_sel, _orig_up
+        con.execute("DELETE FROM incidents WHERE id LIKE 'sync-%'")
+        con.commit()
     ok = all(c for _, c in results)
     lines = [("PASS " if passed else "FAIL ") + name for name, passed in results]
     lines.append("SELFTEST " + ("OK" if ok else "FAILED"))
@@ -3679,6 +3804,171 @@ def build_gui():
             except Exception:
                 pass
 
+    def attach_tooltip(widget, get_text):
+        """Minimal hover tooltip (tiny borderless CTkToplevel) - never calls
+        .resizable()/.transient() on the tooltip window (CTk/Windows bug)."""
+        tip = {"win": None}
+
+        def show(_e=None):
+            if tip["win"] is not None:
+                return
+            try:
+                x = widget.winfo_rootx() + 24
+                y = widget.winfo_rooty() + widget.winfo_height() + 4
+                tw = ctk.CTkToplevel(widget)
+                tw.wm_overrideredirect(True)
+                tw.geometry("+%d+%d" % (x, y))
+                ctk.CTkLabel(tw, text=get_text(), fg_color=T2("card"), text_color=T2("ink"),
+                             corner_radius=6, padx=8, pady=4, font=FONT_SM).pack()
+                tip["win"] = tw
+            except Exception:
+                tip["win"] = None
+
+        def hide(_e=None):
+            if tip["win"] is not None:
+                try:
+                    tip["win"].destroy()
+                except Exception:
+                    pass
+                tip["win"] = None
+
+        widget.bind("<Enter>", show)
+        widget.bind("<Leave>", hide)
+
+    class SyncSettingsDialog(ctk.CTkToplevel):
+        """Phase 3: modal for the Supabase sync credentials. Persisted to
+        sync_config.json NEXT TO incidents.db (gitignored, chmod 600) - never
+        hardcoded, never committed."""
+
+        def __init__(self, app, message=None):
+            super().__init__(app)
+            self.app = app
+            self.configure(fg_color=PAGE_BG)
+            apply_icon(self)
+            self.title(ui_s("Sync settings"))
+            self.geometry("520x430")
+            self.minsize(460, 380)
+            self._cfg_path = sync_engine.config_path_for(get_db_path())
+
+            card = ctk.CTkFrame(self, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
+            card._mpt_role = "card"
+            card.pack(fill="both", expand=True, padx=14, pady=14)
+
+            t = ctk.CTkLabel(card, text=ui_s("Sync settings"), text_color=T2("ink"),
+                             font=FONT_H2, anchor="w")
+            t._mpt_role = "ink"; t._mpt_keep_font = True
+            t.pack(anchor="w", padx=16, pady=(14, 4))
+            hint = ctk.CTkLabel(card, text="sync_config.json (next to incidents.db, gitignored)",
+                                text_color=T2("muted"), font=FONT_SM, anchor="w")
+            hint._mpt_role = "muted"
+            hint.pack(anchor="w", padx=16, pady=(0, 8))
+
+            self.entries = {}
+            cfg, _err = sync_engine.load_config(self._cfg_path) if os.path.isfile(self._cfg_path) else ({}, None)
+            rows = [("SUPABASE_URL", ui_s("Supabase URL"), ""),
+                    ("SUPABASE_ANON_KEY", ui_s("Anon key"), ""),
+                    ("SUPABASE_EMAIL", ui_s("Email"), ""),
+                    ("SUPABASE_PASSWORD", ui_s("Password"), "*")]
+            for key, label, show in rows:
+                ctk.CTkLabel(card, text=label, text_color=T2("ink_soft"), font=FONT_UI,
+                             anchor="w").pack(anchor="w", padx=16, pady=(8, 2))
+                e = ctk.CTkEntry(card, height=34, corner_radius=8, font=FONT_UI,
+                                 border_width=1, border_color=T2("border"),
+                                 show=show if show else None)
+                e.insert(0, cfg.get(key, "") if cfg else "")
+                e.pack(fill="x", padx=16)
+                self.entries[key] = e
+
+            self.msg = ctk.CTkLabel(card, text=message or "", text_color=T2("kill"),
+                                    font=FONT_SM, anchor="w", wraplength=440)
+            self.msg.pack(anchor="w", padx=16, pady=(10, 0))
+            # last-sync readout (short local time) right below the status line
+            self.sync_lbl = ctk.CTkLabel(card, text="", text_color=T2("muted"),
+                                         font=FONT_SM, anchor="w")
+            self.sync_lbl._mpt_role = "muted"
+            self.sync_lbl.pack(anchor="w", padx=16, pady=(4, 0))
+            _v = None
+            try:
+                _c = sqlite3.connect(get_db_path(), timeout=5)
+                _c.row_factory = sqlite3.Row
+                _v = sync_engine.get_last_sync(_c)
+                _c.close()
+            except Exception:
+                _v = None
+            self.sync_lbl.configure(text=ui_s("Last sync: %s") % fmt_sync_ts(_v) if _v
+                                    else ui_s("Not synced yet"))
+
+            self.auto_sync_var = tk.BooleanVar(value=bool(cfg.get("auto_sync", True)) if cfg else True)
+            auto = ctk.CTkCheckBox(card, text=ui_s("Auto-sync on startup"),
+                                   variable=self.auto_sync_var, font=FONT_UI,
+                                   text_color=T2("ink_soft"))
+            auto._mpt_role = "soft"
+            auto.pack(anchor="w", padx=16, pady=(10, 0))
+
+            btns = ctk.CTkFrame(card, fg_color="transparent")
+            btns.pack(side="bottom", fill="x", padx=16, pady=14)
+            save = ctk.CTkButton(btns, text=ui_s("Save credentials"), height=34,
+                                 corner_radius=17, font=FONT_UI_B, command=self._save)
+            save.pack(side="left", padx=(0, 8))
+            test = ctk.CTkButton(btns, text=ui_s("Test connection"), height=34, corner_radius=17,
+                                 font=FONT_UI, command=self._test)
+            test.pack(side="left", padx=(0, 8))
+            ctk.CTkButton(btns, text=ui_s("Cancel"), height=34, corner_radius=17,
+                          font=FONT_UI, command=self._on_close).pack(side="right")
+            try:
+                self.grab_set()
+            except Exception:
+                pass
+            app._sync_dlg = self
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        def _on_close(self):
+            try:
+                if getattr(self.app, "_sync_dlg", None) is self:
+                    self.app._sync_dlg = None
+            except Exception:
+                pass
+            self.destroy()
+
+        def _values(self):
+            return {k: e.get().strip() for k, e in self.entries.items()}
+
+        def _save(self):
+            vals = self._values()
+            vals["auto_sync"] = bool(self.auto_sync_var.get())
+            missing = [k for k in sync_engine.CONFIG_KEYS if not vals.get(k)]
+            if missing:
+                self.msg.configure(text="Missing: " + ", ".join(missing))
+                return
+            try:
+                sync_engine.save_config(self._cfg_path, vals)
+                self.msg.configure(text_color=T2("ink_soft"))
+                self.msg.configure(text=ui_s("Credentials saved to sync_config.json (never committed to git)."))
+            except Exception as exc:
+                self.msg.configure(text=str(exc))
+
+        def _test(self):
+            self._save()
+            cfg, err = sync_engine.load_config(self._cfg_path)
+            if err:
+                self.msg.configure(text=err)
+                return
+            self.msg.configure(text=ui_s("Syncing..."))
+            def work():
+                try:
+                    token = sync_engine.authenticate(cfg)
+                    self.after(0, lambda: self.msg.configure(
+                        text_color=T2("ink_soft"),
+                        text=ui_s("Connected as %s") % cfg["SUPABASE_EMAIL"]))
+                except Exception as exc:
+                    self.after(0, lambda: self.msg.configure(text_color=T2("kill"), text=str(exc)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def apply_theme(self):
+            self.configure(fg_color=T2("page"))
+            apply_theme_to(self)
+
     class App(ctk.CTk):
         GROUP_BY = [("State", "state"), ("Attack type", "type"), ("Year", "year"),
                     ("Perpetrator", "perpetrator"), ("Verification status", "status"),
@@ -3735,6 +4025,8 @@ def build_gui():
             _splash_text("Rendering interface...")
             self.refresh()
             self.relang_ui()   # apply the persisted EN|ES language to all labels/combos
+            self._refresh_sync_status()   # Phase 3: last-sync readout in tooltip + settings dialog
+            self.after(2000, self._auto_sync_on_startup)   # silent background sync at startup
             # open maximized by default
             try:
                 self.state("zoomed")
@@ -4018,6 +4310,81 @@ def build_gui():
             CH = THEME["chart"]
             self._apply_theme()
 
+        # ----- Phase 3: two-way cloud sync (manual, background thread) -----
+        def _refresh_sync_status(self):
+            """Recompute the short local-time last-sync readout; shown in the
+            Sync button tooltip and inside the settings dialog."""
+            v = None
+            try:
+                con = sqlite3.connect(get_db_path(), timeout=5)
+                con.row_factory = sqlite3.Row
+                v = sync_engine.get_last_sync(con)
+                con.close()
+            except Exception:
+                v = None
+            self._last_sync_raw = v
+            self._sync_tip_txt = ui_s("Last sync: %s") % fmt_sync_ts(v) if v else ui_s("Not synced yet")
+            dlg = getattr(self, "_sync_dlg", None)
+            lbl = getattr(dlg, "sync_lbl", None) if dlg is not None else None
+            if lbl is not None:
+                try:
+                    if dlg.winfo_exists():
+                        lbl.configure(text=self._sync_tip_txt)
+                except Exception:
+                    pass
+
+        def on_sync_clicked(self, silent=False):
+            """Manual (silent=False, popups) or automatic startup sync
+            (silent=True: no success popup, no error popup when offline)."""
+            if getattr(self, "_sync_running", False):
+                return
+            cfg_path = sync_engine.config_path_for(get_db_path())
+            cfg, err = sync_engine.load_config(cfg_path)
+            if err:
+                if not silent:
+                    self.open_sync_settings(message=err)
+                return
+            self._sync_running = True
+            if self.sync_btn.winfo_exists():
+                self.sync_btn.configure(state="disabled")
+            self._sync_tip_txt = ui_s("Syncing...")
+
+            def work():
+                try:
+                    summary = sync_engine.run_sync(get_db_path(), cfg_path)
+                    self.after(0, lambda: self._on_sync_done(summary, None, silent))
+                except Exception as exc:
+                    self.after(0, lambda: self._on_sync_done(None, exc, silent))
+            threading.Thread(target=work, daemon=True).start()
+
+        def _auto_sync_on_startup(self):
+            """Silent one-shot sync ~2s after the GUI is up, only when
+            sync_config.json exists with all 4 credentials and the
+            'Auto-sync on startup' checkbox is enabled."""
+            cfg_path = sync_engine.config_path_for(get_db_path())
+            cfg, _err = sync_engine.load_config_if_present(cfg_path)
+            if not cfg or not cfg.get("auto_sync", True):
+                return
+            self.on_sync_clicked(silent=True)
+
+        def _on_sync_done(self, summary, exc, silent=False):
+            self._sync_running = False
+            if self.sync_btn.winfo_exists():
+                self.sync_btn.configure(state="normal")
+            self._refresh_sync_status()
+            if exc is not None:
+                if not silent:   # offline/unreachable at startup: fail quietly
+                    messagebox.showerror(ui_s("Sync failed"), str(exc))
+                return
+            if summary["pulled"] > 0:
+                self.refresh()   # records, journalists, KPIs, overview dirty flags
+            if not silent:
+                messagebox.showinfo(ui_s("Sync complete"),
+                                    ui_s("Pushed %d, pulled %d.") % (summary["pushed"], summary["pulled"]))
+
+        def open_sync_settings(self, message=None):
+            SyncSettingsDialog(self, message=message)
+
         # ----- header -----
         def _build_header(self):
             # ----- slim 56px LinkedIn-style top navigation bar -----
@@ -4085,6 +4452,18 @@ def build_gui():
                 b.pack(side="left", padx=1)
                 self.lang_btns[code] = b
             self._style_lang_btns()
+            # Phase 3: cloud sync button + settings gear (left of the EN|ES pills);
+            # the last-sync readout lives in the settings dialog + button tooltip
+            self._sync_tip_txt = ui_s("Not synced yet")
+            self.sync_btn = ctk.CTkButton(bar, text=ui_s("Sync"), width=76, height=30,
+                                          corner_radius=15, font=FONT_SM_B,
+                                          command=self.on_sync_clicked)
+            self.sync_btn.pack(side="right", padx=(0, 4))
+            attach_tooltip(self.sync_btn, lambda: self._sync_tip_txt)
+            self.sync_cfg_btn = ctk.CTkButton(bar, text="⚙", width=30, height=30,
+                                              corner_radius=15, font=FONT_SM_B,
+                                              command=self.open_sync_settings)
+            self.sync_cfg_btn.pack(side="right", padx=(0, 8))
 
         # ----- metrics strip (top of Records) + quick dossiers (right of Journalists) -----
         def _build_stats(self):
@@ -4628,15 +5007,15 @@ def build_gui():
             jid = getattr(self, "selected_journalist_id", None)
             if not jid:
                 return
-            row = self.con.execute("SELECT * FROM journalists WHERE id=?", (jid,)).fetchone()
+            row = self.con.execute("SELECT * FROM journalists WHERE id=? AND deleted_at IS NULL", (jid,)).fetchone()
             if row is None:
                 self.selected_journalist_id = None
                 self._update_journalist_buttons()
                 return
             name = row["name"] or jid
             n = self.con.execute(
-                "SELECT COUNT(*) c FROM incidents WHERE journalist_id=? "
-                "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?)",
+                "SELECT COUNT(*) c FROM incidents WHERE deleted_at IS NULL AND (journalist_id=? "
+                "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?))",
                 (jid, name)).fetchone()["c"]
             if n == 0:
                 msg = ui_s("Delete the dossier for %s? This cannot be undone.") % name
@@ -4647,11 +5026,16 @@ def build_gui():
                 return
             try:
                 self.con.execute("BEGIN")
+                # soft deletes (tombstones) so the deletion propagates via cloud sync
+                _now = now_iso()
                 self.con.execute(
-                    "DELETE FROM incidents WHERE journalist_id=? "
-                    "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?)", (jid, name))
-                self.con.execute("DELETE FROM journalist_articles WHERE journalist_id=?", (jid,))
-                self.con.execute("DELETE FROM journalists WHERE id=?", (jid,))
+                    "UPDATE incidents SET deleted_at=?, updated_at=? WHERE journalist_id=? "
+                    "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?)", (_now, _now, jid, name))
+                self.con.execute(
+                    "UPDATE journalist_articles SET deleted_at=?, updated_at=? WHERE journalist_id=?",
+                    (_now, _now, jid))
+                self.con.execute(
+                    "UPDATE journalists SET deleted_at=?, updated_at=? WHERE id=?", (_now, _now, jid))
                 self.con.commit()
             except Exception as exc:
                 self.con.rollback()
@@ -4689,11 +5073,11 @@ def build_gui():
             search = self.jq.get().strip() if getattr(self, "jq", None) else ""
             rows = []
             for r in self.con.execute(
-                    "SELECT * FROM journalists ORDER BY name COLLATE NOCASE ASC").fetchall():
+                    "SELECT * FROM journalists WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE ASC").fetchall():
                 j = dict(r)
                 j["_count"] = self.con.execute(
-                    "SELECT COUNT(*) c FROM incidents WHERE journalist_id=? "
-                    "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?)",
+                    "SELECT COUNT(*) c FROM incidents WHERE deleted_at IS NULL AND (journalist_id=? "
+                    "OR ((journalist_id IS NULL OR journalist_id='') AND victim=?))",
                     (j["id"], j.get("name") or "")).fetchone()["c"]
                 if search:
                     hay = _norm(" ".join(str(j.get(k) or "") for k in
@@ -5284,7 +5668,7 @@ def build_gui():
                 fig.subplots_adjust(left=0.20, right=0.97, top=0.86, bottom=0.12, wspace=0.75)
             else:
                 ax = fig.add_subplot(111)
-                jrows = self.con.execute("SELECT * FROM journalists").fetchall()
+                jrows = self.con.execute("SELECT * FROM journalists WHERE deleted_at IS NULL").fetchall()
                 jmap = {j["name"]: jrow_to_dict(j) for j in jrows}
                 key = "beat" if "Beat" in mode else "role_title"
                 counts = {}
@@ -5865,7 +6249,8 @@ def build_gui():
                     if not j or _norm(j.get("name") or "") != _norm(rec["victim"]):
                         jid = None   # user typed a different name after picking
                 if not jid:
-                    matches = [dict(r) for r in self.con.execute("SELECT * FROM journalists").fetchall()
+                    matches = [dict(r) for r in self.con.execute(
+                                   "SELECT * FROM journalists WHERE deleted_at IS NULL").fetchall()
                                if _norm(r["name"] or "") == _norm(rec["victim"])]
                     if matches:
                         choice = self._ask_link_or_create(rec["victim"], matches)
@@ -6165,7 +6550,8 @@ def build_gui():
                 # prefer the incident's entity link (journalist_id) over the name string,
                 # so two same-name journalists never open each other's dossiers
                 row = self.con.execute(
-                    "SELECT journalist_id FROM incidents WHERE victim=? AND journalist_id IS NOT NULL "
+                    "SELECT journalist_id FROM incidents WHERE deleted_at IS NULL AND victim=? "
+                    "AND journalist_id IS NOT NULL "
                     "AND journalist_id<>'' ORDER BY date DESC LIMIT 1", (name,)).fetchone()
                 if row:
                     return self.open_case_file_by_id(row["journalist_id"])
