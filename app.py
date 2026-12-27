@@ -186,7 +186,7 @@ def _splash_close():
             pass
 
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 
 
 # ---------------- Reference data (mirrors index.html) ----------------
@@ -2147,7 +2147,7 @@ def run_selftest():
         check("overview chart pipeline renders PNG", False)
     # update-checker semver comparison (stdlib only, no network in selftest)
     check("update checker semver compare",
-          _ver_tuple("v2.2.1") == (2, 2, 1) and _ver_tuple(APP_VERSION) == (2, 2, 1)
+          _ver_tuple("v2.2.2") == (2, 2, 2) and _ver_tuple(APP_VERSION) == (2, 2, 2)
           and _ver_tuple("v2.2.0") > _ver_tuple("v2.1.2") and _ver_tuple("v2.1.10") > _ver_tuple("v2.1.9")
           and _ver_tuple("v2.1.1") < _ver_tuple("v2.1.2") and _ver_tuple("garbage") == (0, 0, 0))
     # --- Phase 3 sync: schema columns, soft delete, LWW merge (mocked REST) ---
@@ -5292,19 +5292,36 @@ def build_gui():
             if not counts:
                 ax.text(0.5, 0.5, "No data for the selected filters", ha="center", va="center")
                 ax.axis("off")
+                fig.subplots_adjust(bottom=0.25, top=0.90, left=0.08, right=0.98)
             else:
                 items = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:20]
-                bars = ax.bar([k for k, _ in items], [v for _, v in items], color="#991B1B")
-                ax.bar_label(bars, padding=2)   # counts above each bar
                 ax.set_title(f"Incidents by {glabel.lower()} (n={len(rows)})", color=INK)
-                ax.set_ylabel("Cases", color=MUTED)
-                ax.tick_params(axis="x", rotation=45)
-                for lbl in ax.get_xticklabels():
-                    lbl.set_ha("right")
-                ax.margins(y=0.15)
-                self._style_ax(ax, grid_axis="y")
-            # bottom=0.25 leaves room so angled labels never touch/clip the bottom edge
-            fig.subplots_adjust(bottom=0.25, top=0.90, left=0.08, right=0.98)
+                # horizontal bars read much cleaner for many/long category labels
+                # (e.g. "Equipment confiscation or destruction"); vertical bars only
+                # for short labels, with wrapped text + angled ticks so nothing clips
+                long_labels = len(items) > 8 or max((len(k) for k, _ in items), default=0) > 14
+                if long_labels:
+                    labels = [textwrap.fill(k, 24) for k, _ in items]
+                    bars = ax.barh(labels, [v for _, v in items], color="#991B1B")
+                    ax.bar_label(bars, padding=2, fontsize=8)
+                    ax.invert_yaxis()
+                    ax.set_xlabel("Cases", color=MUTED)
+                    ax.margins(x=0.15)
+                    ax.tick_params(axis="y", labelsize=8)
+                    self._style_ax(ax, grid_axis="x")
+                    fig.subplots_adjust(bottom=0.08, top=0.90, left=0.30, right=0.97)
+                else:
+                    labels = [textwrap.fill(k, 18) for k, _ in items]
+                    bars = ax.bar(labels, [v for _, v in items], color="#991B1B")
+                    ax.bar_label(bars, padding=2)
+                    ax.set_ylabel("Cases", color=MUTED)
+                    ax.tick_params(axis="x", rotation=35, labelsize=8)
+                    for lbl in ax.get_xticklabels():
+                        lbl.set_ha("right")
+                    ax.margins(y=0.15)
+                    self._style_ax(ax, grid_axis="y")
+                    # extra bottom margin so angled wrapped labels never clip
+                    fig.subplots_adjust(bottom=0.28, top=0.90, left=0.08, right=0.98)
             self.canvases["Bar chart"].draw_idle()
 
         def _draw_pie(self, rows):
@@ -5320,16 +5337,18 @@ def build_gui():
                 vals = [v for _, v in items]
                 total = sum(vals)
 
+                # tiny slices get NO direct labels/pct text (they overlap) - every
+                # category is identified in the side legend instead, with count + %
                 def autopct(p):
-                    return f"{p:.1f}%\n({round(p * total / 100)})"
+                    return f"{p:.0f}%" if p >= 4 else ""
 
                 # 7-step burgundy-to-rose palette, cycling cleanly past 7 categories
                 colors = [BURGUNDY_PALETTE[i % len(BURGUNDY_PALETTE)] for i in range(len(vals))]
-                wedges, texts, autotexts = ax.pie(
-                    vals, labels=[k for k, _ in items], autopct=autopct, startangle=90,
+                wedges, _texts, autotexts = ax.pie(
+                    vals, labels=None, autopct=autopct, startangle=90,
                     colors=colors,
-                    wedgeprops=dict(width=0.52, edgecolor="white"), pctdistance=0.74,
-                    textprops=dict(fontsize=9))
+                    wedgeprops=dict(width=0.52, edgecolor="white"), pctdistance=0.78,
+                    textprops=dict(fontsize=8))
                 for i, at in enumerate(autotexts):
                     # white bold on the dark burgundy shades; switch to dark charcoal
                     # only on the light rose shades (#DC788A/#E8A0AD), which appear
@@ -5337,13 +5356,16 @@ def build_gui():
                     light_rose = len(vals) >= 6 and (i % len(BURGUNDY_PALETTE)) in (5, 6)
                     at.set_color("#1F2937" if light_rose else "#FFFFFF")
                     at.set_fontweight("bold")
-                for t in texts:               # category labels: dark, outside
-                    t.set_color(INK_SOFT)
+                # clean side legend: name (count, pct%) for EVERY slice, even 1-case ones
+                legend_labels = [f"{k}  ({v}, {100.0 * v / total:.1f}%)" for k, v in items]
+                ax.legend(wedges, legend_labels, loc="center left", bbox_to_anchor=(1.02, 0.5),
+                          fontsize=8, frameon=False, title=glabel, title_fontsize=9)
                 ax.set_title(f"Share by {glabel.lower()} (n={total})", color=INK)
                 self._style_ax(ax, grid_axis=None)   # hide all spines around the donut
                 for s in ("left", "bottom"):
                     ax.spines[s].set_visible(False)
-            fig.subplots_adjust(left=0.03, right=0.72, top=0.90, bottom=0.05)
+            # right=0.60 leaves room for the side legend so it is never clipped
+            fig.subplots_adjust(left=0.02, right=0.60, top=0.90, bottom=0.05)
             self.canvases["Pie / donut"].draw_idle()
 
         def _draw_map(self, rows):
@@ -5543,20 +5565,29 @@ def build_gui():
                     incs = multi[name]
                     xs = [datetime.strptime(r["date"], "%Y-%m-%d") for r in incs]
                     ax.plot(xs, [y] * len(xs), color="#CC5268", lw=1.5, zorder=1)
-                    for r, x in zip(incs, xs):
+                    for j, (r, x) in enumerate(zip(incs, xs)):
                         ax.scatter([x], [y], s=70, zorder=2, edgecolor="white",
                                    color=sev_color.get(r["type"], "#DC788A"))
-                        ax.annotate(f"{r['date']} · {r['type']}", (x, y),
-                                    textcoords="offset points", xytext=(0, 8),
+                        # stagger close labels: alternate above / below the row line,
+                        # short MM-DD · Type text so neighbours never collide
+                        above = (j % 2 == 0)
+                        short_type = (r["type"][:16] + "…") if len(r["type"]) > 17 else r["type"]
+                        mmdd = datetime.strptime(r["date"], "%Y-%m-%d").strftime("%m-%d")
+                        ax.annotate(f"{mmdd} · {short_type}", (x, y),
+                                    textcoords="offset points",
+                                    xytext=(0, 9 if above else -13),
                                     fontsize=6.5, ha="center", color=INK_SOFT)
                 ax.set_yticks(range(len(names)))
                 ax.set_yticklabels(names, fontsize=9)
                 ax.invert_yaxis()
+                # breathing room top AND bottom so staggered labels never touch the title
+                ax.set_ylim(len(names) - 0.35, -0.85)
                 ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
                 ax.set_title("Repeat-target journalists: incident progression (2+ incidents each)", color=INK)
                 self._style_ax(ax, grid_axis="x")
                 fig.autofmt_xdate(rotation=30)
-            fig.subplots_adjust(bottom=0.18, top=0.90, left=0.22, right=0.98)
+                top = 0.90 if len(names) > 4 else 0.78   # extra headroom for 1-2 row charts
+                fig.subplots_adjust(bottom=0.18, top=top, left=0.22, right=0.98)
             self.canvases["Escalation"].draw_idle()
 
         def _draw_gaps(self, rows):

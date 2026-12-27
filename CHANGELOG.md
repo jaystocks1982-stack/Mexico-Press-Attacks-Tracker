@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.2.2 — 2026-12-24
+
+### Fixes (Overview charts)
+- **Bar chart:** long/many category labels now render as a horizontal `barh` chart with wrapped labels (`textwrap.fill(..., 24)`); short-label mode keeps vertical bars but wraps labels (`fill(..., 18)`), rotates 35° with `ha="right"`, and gets `bottom=0.28` margin — no more bottom clipping.
+- **Pie / donut:** tiny slices (<4%) no longer draw inner `autopct` text and no slice draws direct outer labels; every category (even 1-case slices) is listed in a clean side legend (`name (count, pct%)`) with `right=0.60` margin — zero overlap.
+- **Escalation:** dot labels are shortened to `MM-DD · Type`, staggered alternating above/below each row, with extra top/bottom y-limits (`set_ylim(len-0.35, -0.85)`) and more headroom for 1–2 row charts — no more colliding labels or title collisions.
+
+
 ## v2.2.1 — 2026-12-24
 
 ### Fixes
