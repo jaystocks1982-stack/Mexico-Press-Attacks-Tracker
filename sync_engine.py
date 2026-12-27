@@ -23,13 +23,20 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-# The four synced tables and their primary keys (translation_cache is composite).
-TABLES = ["journalists", "incidents", "journalist_articles", "translation_cache"]
+# All synced tables and their primary keys (translation_cache is composite).
+# Phase 4 (v3.0.0) adds case management / directory / action-queue tables.
+TABLES = ["journalists", "incidents", "journalist_articles", "translation_cache",
+          "support_cases", "case_logs", "contacts_journalists", "contacts_partners", "tasks"]
 PKS = {
     "journalists": ("id",),
     "incidents": ("id",),
     "journalist_articles": ("id",),
     "translation_cache": ("source_hash", "target_lang"),
+    "support_cases": ("id",),
+    "case_logs": ("id",),
+    "contacts_journalists": ("id",),
+    "contacts_partners": ("id",),
+    "tasks": ("id",),
 }
 CONFIG_KEYS = ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_EMAIL", "SUPABASE_PASSWORD")
 
@@ -151,7 +158,10 @@ def _parse_ts(v):
     if not v:
         return None
     try:
-        return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)   # naive (legacy local) -> treat as UTC
+        return dt
     except Exception:
         return None
 
@@ -255,20 +265,41 @@ def run_sync(db_path, cfg_path, log=print):
         sync_started = now_iso()          # watermark captured BEFORE pulling, so
         # anything changed during the sync is picked up next time
         per_table = {}
+        errors = {}
         total_pushed = total_pulled = 0
         for table in TABLES:
-            res = sync_table(con, cfg, token, table, since)
-            per_table[table] = res
-            total_pushed += res["pushed"]
-            total_pulled += res["pulled"]
-            log("[sync] %-22s pushed=%d pulled=%d" % (table, res["pushed"], res["pulled"]))
-        set_last_sync(con, sync_started)
+            try:
+                res = sync_table(con, cfg, token, table, since)
+                per_table[table] = res
+                total_pushed += res["pushed"]
+                total_pulled += res["pulled"]
+                log("[sync] %-22s pushed=%d pulled=%d" % (table, res["pushed"], res["pulled"]))
+            except Exception as exc:
+                # Graceful per-table failure: e.g. a Phase-4 table not yet created
+                # in Supabase (404) must not crash the core incidents/journalists sync.
+                msg = str(exc)
+                if "404" in msg or "PGRST" in msg or "does not exist" in msg or "Not Found" in msg:
+                    msg = ("table '%s' not found in Supabase (run supabase_schema.sql) - skipped"
+                           % table)
+                errors[table] = msg
+                log("[sync] %-22s SKIPPED: %s" % (table, msg))
+        # Advance the watermark ONLY when every table synced cleanly. If any
+        # table was skipped (e.g. 404 before its SQL ran in Supabase), the
+        # watermark must stay at the last fully-successful sync - otherwise rows
+        # whose updated_at falls between the old watermark and now would be
+        # filtered out by "updated_at > last_sync_at" and never pushed.
+        if errors:
+            log("[sync] errors present - keeping last_sync_at=%s" % (since or "(none)"))
+        else:
+            set_last_sync(con, sync_started)
         return {
-            "ok": True,
+            "ok": not errors,
             "pushed": total_pushed,
             "pulled": total_pulled,
             "per_table": per_table,
-            "last_sync_at": sync_started,
+            "errors": errors,
+            "last_sync_at": sync_started if not errors else since,
+            "watermark_advanced": not errors,
             "first_sync": since is None,
         }
     finally:

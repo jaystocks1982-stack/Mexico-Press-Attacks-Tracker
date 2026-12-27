@@ -224,3 +224,138 @@ create policy "authenticated delete journalist photos"
 alter publication supabase_realtime add table public.journalists;
 alter publication supabase_realtime add table public.incidents;
 alter publication supabase_realtime add table public.journalist_articles;
+
+-- ============================================================================
+-- Phase 4 (v3.0.0): case management, directory & action queue.
+-- Same sync conventions: TEXT pk, updated_at (auto-stamped), deleted_at
+-- soft-delete tombstone. Strict RLS: authenticated users only.
+-- ============================================================================
+
+create table if not exists public.support_cases (
+  id                  text primary key,
+  journalist_name     text default '',
+  outlet              text default '',
+  role                text default '',
+  state_city          text default '',
+  risk_level          text default 'Monitoring',   -- Critical/High/Moderate/Monitoring/Closed
+  situation_summary   text default '',
+  check_in_days       integer default 14,
+  last_contacted_at   text default '',
+  support_needs_json  text default '{}',            -- JSON dict category -> {status, note}
+  partner_ids_json    text default '[]',            -- JSON list of contacts_partners.id
+  notes               text default '',
+  updated_at          timestamptz not null default now(),
+  deleted_at          timestamptz null
+);
+
+create table if not exists public.case_logs (
+  id          text primary key,
+  case_id     text default '',                      -- soft link -> support_cases.id
+  logged_at   text default '',
+  channel     text default 'Signal',                -- Signal/WhatsApp/Email/Proton/Phone/In person/Other
+  summary     text default '',
+  updated_at  timestamptz not null default now(),
+  deleted_at  timestamptz null
+);
+
+create table if not exists public.contacts_journalists (
+  id                text primary key,
+  name              text default '',
+  outlet            text default '',
+  role              text default '',
+  state_city        text default '',
+  preferred_channel text default 'Signal',
+  phone_handle      text default '',
+  email             text default '',
+  emergency_contact text default '',
+  languages         text default '',
+  notes             text default '',
+  updated_at        timestamptz not null default now(),
+  deleted_at        timestamptz null
+);
+
+create table if not exists public.contacts_partners (
+  id            text primary key,
+  org_name      text default '',
+  category      text default 'Other',
+  contact_person text default '',
+  email         text default '',
+  phone_signal  text default '',
+  focus_area    text default '',
+  notes         text default '',
+  updated_at    timestamptz not null default now(),
+  deleted_at    timestamptz null
+);
+
+create table if not exists public.tasks (
+  id         text primary key,
+  title      text default '',
+  case_id    text default '',                        -- optional link -> support_cases.id
+  partner_id text default '',                        -- optional link -> contacts_partners.id
+  priority   text default 'Normal',                  -- Urgent/Normal/Low
+  due_date   text default '',                        -- YYYY-MM-DD, nullable
+  status     text default 'Open',                    -- Open/Done
+  notes      text default '',
+  updated_at timestamptz not null default now(),
+  deleted_at timestamptz null
+);
+
+create index if not exists idx_case_logs_case        on public.case_logs (case_id);
+create index if not exists idx_case_logs_updated_at  on public.case_logs (updated_at);
+create index if not exists idx_support_cases_risk    on public.support_cases (risk_level);
+create index if not exists idx_support_cases_updated on public.support_cases (updated_at);
+create index if not exists idx_contacts_j_updated    on public.contacts_journalists (updated_at);
+create index if not exists idx_contacts_p_updated    on public.contacts_partners (updated_at);
+create index if not exists idx_tasks_status          on public.tasks (status);
+create index if not exists idx_tasks_due             on public.tasks (due_date);
+create index if not exists idx_tasks_updated         on public.tasks (updated_at);
+
+-- auto-update triggers (same set_updated_at function as Phase 1-3)
+-- NOTE: DDL in a loop must run inside a PL/pgSQL DO block with FOREACH.
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['support_cases', 'case_logs', 'contacts_journalists', 'contacts_partners', 'tasks'] loop
+    execute format('drop trigger if exists trg_%I_updated_at on public.%I', t, t);
+    execute format('create trigger trg_%I_updated_at before update on public.%I for each row execute function public.set_updated_at()', t, t);
+  end loop;
+end $$;
+
+-- RLS: strict, authenticated only
+alter table public.support_cases        enable row level security;
+alter table public.case_logs            enable row level security;
+alter table public.contacts_journalists enable row level security;
+alter table public.contacts_partners    enable row level security;
+alter table public.tasks                enable row level security;
+
+create policy "authenticated full access support_cases"
+  on public.support_cases for all to authenticated
+  using (auth.uid() is not null) with check (auth.uid() is not null);
+create policy "authenticated full access case_logs"
+  on public.case_logs for all to authenticated
+  using (auth.uid() is not null) with check (auth.uid() is not null);
+create policy "authenticated full access contacts_journalists"
+  on public.contacts_journalists for all to authenticated
+  using (auth.uid() is not null) with check (auth.uid() is not null);
+create policy "authenticated full access contacts_partners"
+  on public.contacts_partners for all to authenticated
+  using (auth.uid() is not null) with check (auth.uid() is not null);
+create policy "authenticated full access tasks"
+  on public.tasks for all to authenticated
+  using (auth.uid() is not null) with check (auth.uid() is not null);
+
+-- realtime for the new tables
+alter publication supabase_realtime add table public.support_cases;
+alter publication supabase_realtime add table public.case_logs;
+alter publication supabase_realtime add table public.contacts_journalists;
+alter publication supabase_realtime add table public.contacts_partners;
+alter publication supabase_realtime add table public.tasks;
+
+-- explicit grants for the Phase 4 tables (RLS policies already restrict to
+-- authenticated; these grants allow the authenticated role to use the tables)
+grant select, insert, update, delete on table public.support_cases        to authenticated;
+grant select, insert, update, delete on table public.case_logs            to authenticated;
+grant select, insert, update, delete on table public.contacts_journalists to authenticated;
+grant select, insert, update, delete on table public.contacts_partners    to authenticated;
+grant select, insert, update, delete on table public.tasks                to authenticated;

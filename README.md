@@ -7,6 +7,16 @@ Aplicación de escritorio local y privada para documentar ataques contra periodi
 
 ---
 
+## What's new in v3.0.0 — Phase 4: case management, directory & action queue
+
+- **Cases tab** — supported-journalist case cards sorted by risk/overdue with risk pill, live incident context, red overdue check-ins, support checklist, linked partners, check-in log, and one-click **Generate Brief**.
+- **Directory tab** — Journalists | Partners & Stakeholders with search + CRUD and quick Open Case / View Dossier buttons.
+- **Actions tab** — tailored to-do & urgent queue with filter pills and one-tap Open/Done.
+- **Two-way Supabase sync now covers all 9 tables** (LWW on `updated_at`, soft-delete tombstones, RLS via email/password Auth); fixed the watermark-skip bug so no row is ever left behind.
+- Mobile PWA parity: same Cases / Directory / Actions views in the companion app.
+
+---
+
 ## What's new in v2.2.0
 
 - **Two-way Supabase cloud sync (Phase 3)** — a **Sync** button + ⚙ settings dialog in the top bar mirror the local SQLite DB with a private Supabase project (last-write-wins on `updated_at`, soft-delete tombstones so deletions sync too, email/password Auth satisfying strict RLS). Credentials live in a gitignored `sync_config.json` next to the database — never committed. Silent background auto-sync ~2s after startup (toggleable, offline-safe), hover tooltip with the last sync time.
@@ -39,7 +49,7 @@ Aplicación de escritorio local y privada para documentar ataques contra periodi
 
 Download the latest installer from **GitHub Releases**:
 
-👉 `MexicoPressTracker_Setup_v2.2.2.exe`
+👉 `MexicoPressTracker_Setup_v3.0.0.exe`
 
 Run it and follow the prompts. It installs per-user (no admin rights needed) and creates a Start Menu / optional Desktop shortcut. Your data (`incidents.db`, `photos/`) is stored in `%LOCALAPPDATA%\MexicoPressTracker`.
 

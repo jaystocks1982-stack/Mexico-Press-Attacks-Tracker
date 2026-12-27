@@ -186,7 +186,7 @@ def _splash_close():
             pass
 
 
-APP_VERSION = "2.2.2"
+APP_VERSION = "3.0.0"
 
 
 # ---------------- Reference data (mirrors index.html) ----------------
@@ -595,6 +595,77 @@ def migrate(con):
     con.execute("UPDATE translation_cache SET updated_at=? WHERE updated_at IS NULL", (_now,))
     # sync watermark table (last_sync_at) - local only, never pushed
     con.execute("CREATE TABLE IF NOT EXISTS sync_meta (k TEXT PRIMARY KEY, v TEXT)")
+    # --- Phase 4 (v3.0.0): case management, directory & action queue tables ---
+    # Same sync conventions as incidents: TEXT pk, updated_at, deleted_at tombstone.
+    con.execute("""CREATE TABLE IF NOT EXISTS support_cases (
+        id TEXT PRIMARY KEY,
+        journalist_name TEXT DEFAULT '',
+        outlet TEXT DEFAULT '',
+        role TEXT DEFAULT '',
+        state_city TEXT DEFAULT '',
+        risk_level TEXT DEFAULT 'Monitoring',
+        situation_summary TEXT DEFAULT '',
+        check_in_days INTEGER DEFAULT 14,
+        last_contacted_at TEXT DEFAULT '',
+        support_needs_json TEXT DEFAULT '{}',
+        partner_ids_json TEXT DEFAULT '[]',
+        notes TEXT DEFAULT '',
+        updated_at TEXT DEFAULT NULL,
+        deleted_at TEXT DEFAULT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS case_logs (
+        id TEXT PRIMARY KEY,
+        case_id TEXT DEFAULT '',
+        logged_at TEXT DEFAULT '',
+        channel TEXT DEFAULT 'Signal',
+        summary TEXT DEFAULT '',
+        updated_at TEXT DEFAULT NULL,
+        deleted_at TEXT DEFAULT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS contacts_journalists (
+        id TEXT PRIMARY KEY,
+        name TEXT DEFAULT '',
+        outlet TEXT DEFAULT '',
+        role TEXT DEFAULT '',
+        state_city TEXT DEFAULT '',
+        preferred_channel TEXT DEFAULT 'Signal',
+        phone_handle TEXT DEFAULT '',
+        email TEXT DEFAULT '',
+        emergency_contact TEXT DEFAULT '',
+        languages TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        updated_at TEXT DEFAULT NULL,
+        deleted_at TEXT DEFAULT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS contacts_partners (
+        id TEXT PRIMARY KEY,
+        org_name TEXT DEFAULT '',
+        category TEXT DEFAULT 'Other',
+        contact_person TEXT DEFAULT '',
+        email TEXT DEFAULT '',
+        phone_signal TEXT DEFAULT '',
+        focus_area TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        updated_at TEXT DEFAULT NULL,
+        deleted_at TEXT DEFAULT NULL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        title TEXT DEFAULT '',
+        case_id TEXT DEFAULT '',
+        partner_id TEXT DEFAULT '',
+        priority TEXT DEFAULT 'Normal',
+        due_date TEXT DEFAULT '',
+        status TEXT DEFAULT 'Open',
+        notes TEXT DEFAULT '',
+        updated_at TEXT DEFAULT NULL,
+        deleted_at TEXT DEFAULT NULL)""")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_case_logs_case ON case_logs (case_id)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status)")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks (due_date)")
+    for t in ("support_cases", "case_logs", "contacts_journalists", "contacts_partners", "tasks"):
+        tcols = {r[1] for r in con.execute(f"PRAGMA table_info({t})").fetchall()}
+        if "updated_at" not in tcols:
+            con.execute(f"ALTER TABLE {t} ADD COLUMN updated_at TEXT DEFAULT NULL")
+        if "deleted_at" not in tcols:
+            con.execute(f"ALTER TABLE {t} ADD COLUMN deleted_at TEXT DEFAULT NULL")
+        con.execute(f"UPDATE {t} SET updated_at=? WHERE updated_at IS NULL", (_now,))
     # --- entity linking ---
     # 1) legacy databases enforced UNIQUE(name) on journalists; rebuild the table
     #    without it so two different journalists with the same name never merge.
@@ -1178,6 +1249,185 @@ def distinct_years(con):
     ).fetchall()]
 
 
+# ---------------- Phase 4 (v3.0.0): case management, directory & action queue ----------------
+RISK_LEVELS = ["Critical", "High", "Moderate", "Monitoring", "Closed"]
+RISK_ORDER = {r: i for i, r in enumerate(RISK_LEVELS)}
+RISK_COLORS = {"Critical": "#580C1F", "High": "#9E1B32", "Moderate": "#B8334A",
+               "Monitoring": "#475569", "Closed": "#6B7280"}
+CHECK_IN_OPTIONS = [3, 7, 14, 30]
+SUPPORT_CATEGORIES = ["Relocation", "Legal defense", "Digital security", "Psychological support",
+                      "Emergency grant", "Protection Mechanism / Mecanismo", "Public advocacy"]
+SUPPORT_STATUSES = ["Needed", "In progress", "Secured", "N/A"]
+LOG_CHANNELS = ["Signal", "WhatsApp", "Email", "Proton", "Phone", "In person", "Other"]
+PARTNER_CATEGORIES = ["Press Freedom NGO", "Legal Aid", "Diplomatic / Embassy",
+                      "Government / Mecanismo", "Media Outlet", "Donor / Fund",
+                      "Psychosocial", "Digital Security", "Other"]
+TASK_PRIORITIES = ["Urgent", "Normal", "Low"]
+TASK_PRIORITY_COLORS = {"Urgent": "#9E1B32", "Normal": "#475569", "Low": "#6B7280"}
+TASK_FILTERS = ["Overdue", "Today / Week", "Urgent", "All Open", "Done"]
+
+CASE_COLUMNS = ["id", "journalist_name", "outlet", "role", "state_city", "risk_level",
+                "situation_summary", "check_in_days", "last_contacted_at",
+                "support_needs_json", "partner_ids_json", "notes"]
+LOG_COLUMNS = ["id", "case_id", "logged_at", "channel", "summary"]
+CJ_COLUMNS = ["id", "name", "outlet", "role", "state_city", "preferred_channel",
+              "phone_handle", "email", "emergency_contact", "languages", "notes"]
+CP_COLUMNS = ["id", "org_name", "category", "contact_person", "email",
+              "phone_signal", "focus_area", "notes"]
+TASK_COLUMNS = ["id", "title", "case_id", "partner_id", "priority", "due_date", "status", "notes"]
+
+
+def _phase4_list(con, table, order=""):
+    return [dict(r) for r in con.execute(
+        "SELECT * FROM %s WHERE deleted_at IS NULL %s" % (table, order)).fetchall()]
+
+
+def _phase4_upsert(con, table, cols, rec):
+    vals = {c: rec.get(c, "") for c in cols}
+    vals["updated_at"] = now_iso()
+    ph = ",".join(":" + c for c in cols + ["updated_at"])
+    con.execute("INSERT OR REPLACE INTO %s (%s,updated_at) VALUES (%s)"
+                % (table, ",".join(cols), ph), vals)
+    con.commit()
+
+
+def list_cases(con):
+    return _phase4_list(con, "support_cases", "ORDER BY risk_level ASC, last_contacted_at ASC, updated_at DESC")
+
+
+def get_case(con, cid):
+    r = con.execute("SELECT * FROM support_cases WHERE id=? AND deleted_at IS NULL", (cid,)).fetchone()
+    return dict(r) if r else None
+
+
+def upsert_case(con, rec):
+    _phase4_upsert(con, "support_cases", CASE_COLUMNS, rec)
+
+
+def delete_case(con, cid):
+    """Tombstone the case AND its check-in logs so the deletion syncs cleanly."""
+    soft_delete(con, "case_logs", "case_id=?", (cid,))
+    soft_delete(con, "support_cases", "id=?", (cid,))
+
+
+def list_case_logs(con, case_id):
+    return _phase4_list(con, "case_logs", "AND case_id='%s' ORDER BY logged_at DESC, id DESC"
+                        % case_id.replace("'", "''"))
+
+
+def add_case_log(con, case_id, channel, summary):
+    """Append a check-in log entry; bumps support_cases.last_contacted_at if newer."""
+    lid = new_id()
+    now = now_iso()
+    _phase4_upsert(con, "case_logs", LOG_COLUMNS,
+                   {"id": lid, "case_id": case_id, "logged_at": now, "channel": channel, "summary": summary})
+    con.execute("UPDATE support_cases SET last_contacted_at=?, updated_at=? "
+                "WHERE id=? AND (last_contacted_at IS NULL OR last_contacted_at='' OR last_contacted_at<?)",
+                (now, now, case_id, now))
+    con.commit()
+    return lid
+
+
+def list_contacts_journalists(con):
+    return _phase4_list(con, "contacts_journalists", "ORDER BY name COLLATE NOCASE ASC")
+
+
+def get_contact_journalist(con, cid):
+    r = con.execute("SELECT * FROM contacts_journalists WHERE id=? AND deleted_at IS NULL", (cid,)).fetchone()
+    return dict(r) if r else None
+
+
+def upsert_contact_journalist(con, rec):
+    _phase4_upsert(con, "contacts_journalists", CJ_COLUMNS, rec)
+
+
+def delete_contact_journalist(con, cid):
+    soft_delete(con, "contacts_journalists", "id=?", (cid,))
+
+
+def list_contacts_partners(con):
+    return _phase4_list(con, "contacts_partners", "ORDER BY org_name COLLATE NOCASE ASC")
+
+
+def get_contact_partner(con, pid):
+    r = con.execute("SELECT * FROM contacts_partners WHERE id=? AND deleted_at IS NULL", (pid,)).fetchone()
+    return dict(r) if r else None
+
+
+def upsert_contact_partner(con, rec):
+    _phase4_upsert(con, "contacts_partners", CP_COLUMNS, rec)
+
+
+def delete_contact_partner(con, pid):
+    soft_delete(con, "contacts_partners", "id=?", (pid,))
+
+
+def list_tasks(con):
+    return _phase4_list(con, "tasks", "ORDER BY (status='Open') DESC, (due_date='') ASC, due_date ASC, updated_at DESC")
+
+
+def upsert_task(con, rec):
+    _phase4_upsert(con, "tasks", TASK_COLUMNS, rec)
+
+
+def toggle_task(con, tid, status):
+    con.execute("UPDATE tasks SET status=?, updated_at=? WHERE id=?", (status, now_iso(), tid))
+    con.commit()
+
+
+def delete_task(con, tid):
+    soft_delete(con, "tasks", "id=?", (tid,))
+
+
+def case_overdue(rec):
+    """True when the check-in is overdue (last contact older than check_in_days).
+    Falls back to updated_at when never contacted."""
+    ref = rec.get("last_contacted_at") or rec.get("updated_at") or ""
+    try:
+        days = int(rec.get("check_in_days") or 14)
+    except Exception:
+        days = 14
+    if not ref:
+        return True
+    try:
+        last = datetime.fromisoformat(ref.replace("Z", "+00:00"))
+    except Exception:
+        return False
+    return (datetime.now(timezone.utc) - last).days > days
+
+
+def urgent_open_cases(con):
+    """Count of open cases that are Critical/High risk AND overdue (tab badge)."""
+    n = 0
+    for c in list_cases(con):
+        if c.get("risk_level") in ("Critical", "High") and case_overdue(c):
+            n += 1
+    return n
+
+
+def support_summary(rec):
+    """Short checklist roll-up, e.g. '2 Secured · 1 In progress'."""
+    try:
+        needs = json.loads(rec.get("support_needs_json") or "{}")
+    except Exception:
+        needs = {}
+    counts = {}
+    for cat, v in needs.items():
+        st = (v or {}).get("status") or "Needed"
+        if st != "N/A":
+            counts[st] = counts.get(st, 0) + 1
+    order = ["Needed", "In progress", "Secured"]
+    parts = ["%d %s" % (counts[s], s) for s in order if counts.get(s)]
+    return " · ".join(parts) if parts else "—"
+
+
+def case_incidents(con, name):
+    """Recent incidents for a case, matched by journalist name (live query)."""
+    if not name:
+        return []
+    return incidents_for_journalist(con, name)
+
+
 # ---------------- Metrics & export (mirror index.html dashboard) ----------------
 def compute_metrics(rows):
     year_ago = (date.today() - timedelta(days=365)).isoformat()
@@ -1619,6 +1869,30 @@ UI_ES = {
     "Test connection": "Probar conexión",
     "Connected as %s": "Conectado como %s",
     "Auto-sync on startup": "Sincronización automática al iniciar",
+    # Phase 4 (v3.0.0)
+    "Cases": "Casos", "Directory": "Directorio", "Actions": "Acciones",
+    "Add case": "Agregar caso", "Add contact": "Agregar contacto", "Add task": "Agregar tarea",
+    "Open": "Abrir", "Delete": "Eliminar", "Edit": "Editar",
+    "Generate Brief": "Generar informe", "Brief copied to clipboard.": "Informe copiado al portapapeles.",
+    "Check-in Log": "Registro de contactos", "Recent Incidents": "Incidentes recientes",
+    "Support needs": "Necesidades de apoyo", "Linked partners": "Organizaciones vinculadas",
+    "Risk level": "Nivel de riesgo", "Check-in (days)": "Contacto (días)", "Last contacted": "Último contacto",
+    "Overdue": "Vencido", "Today / Week": "Hoy / Semana", "All Open": "Todos abiertos",
+    "Priority": "Prioridad", "Due date": "Fecha límite", "Title": "Título",
+    "Journalists": "Periodistas", "Partners & Stakeholders": "Socios e interesados",
+    "Open Case": "Abrir caso", "View Dossier": "Ver expediente",
+    "Situation summary": "Resumen de la situación", "Notes": "Notas",
+    "Channel": "Canal", "Summary": "Resumen", "Name": "Nombre", "Role": "Rol",
+    "State / City": "Estado / Ciudad", "Phone / Signal": "Tel / Signal", "Emergency contact": "Contacto de emergencia",
+    "Languages": "Idiomas", "Org name": "Organización", "Category": "Categoría",
+    "Contact person": "Persona de contacto", "Focus area": "Área de enfoque",
+    "Status": "Estatus", "No cases yet.": "Aún no hay casos.", "No contacts yet.": "Aún no hay contactos.",
+    "No tasks yet.": "Aún no hay tareas.", "Log entry": "Entrada de registro",
+    "Add log": "Agregar registro", "Case": "Caso", "Partner": "Socio",
+    "(none)": "(ninguno)", "Search cases...": "Buscar casos...",
+    "Search contacts...": "Buscar contactos...", "Search tasks...": "Buscar tareas...",
+    "Incidents": "Incidentes", "overdue": "vencido", "due": "vence",
+    "Source ↗": "Fuente ↗", "Recent Incidents": "Incidentes recientes",
     "Download Update": "Descargar actualización", "Dismiss": "Descartar",
     "Check for Updates": "Buscar actualizaciones",
     "You are up to date (%s).": "Ya tienes la versión más reciente (%s).",
@@ -2147,7 +2421,7 @@ def run_selftest():
         check("overview chart pipeline renders PNG", False)
     # update-checker semver comparison (stdlib only, no network in selftest)
     check("update checker semver compare",
-          _ver_tuple("v2.2.2") == (2, 2, 2) and _ver_tuple(APP_VERSION) == (2, 2, 2)
+          _ver_tuple("v3.0.0") == (3, 0, 0) and _ver_tuple(APP_VERSION) == (3, 0, 0)
           and _ver_tuple("v2.2.0") > _ver_tuple("v2.1.2") and _ver_tuple("v2.1.10") > _ver_tuple("v2.1.9")
           and _ver_tuple("v2.1.1") < _ver_tuple("v2.1.2") and _ver_tuple("garbage") == (0, 0, 0))
     # --- Phase 3 sync: schema columns, soft delete, LWW merge (mocked REST) ---
@@ -2213,6 +2487,65 @@ def run_selftest():
     finally:
         sync_engine.rest_select_all, sync_engine.rest_upsert = _orig_sel, _orig_up
         con.execute("DELETE FROM incidents WHERE id LIKE 'sync-%'")
+        con.commit()
+    # --- Phase 4 (v3.0.0): new tables CRUD + soft delete + LWW sync (mocked REST) ---
+    for t in ("support_cases", "case_logs", "contacts_journalists", "contacts_partners", "tasks"):
+        cols = {r[1] for r in con.execute(f"PRAGMA table_info({t})").fetchall()}
+        check("phase4 table %s has sync cols" % t, {"id", "updated_at", "deleted_at"} <= cols)
+    # CRUD + tombstone on support_cases
+    upsert_case(con, {"id": "case-1", "journalist_name": "Test Person", "risk_level": "High",
+                      "check_in_days": 7, "support_needs_json": '{"Relocation": {"status": "Secured", "note": "x"}}',
+                      "partner_ids_json": "[]"})
+    check("case upsert + read", (get_case(con, "case-1") or {}).get("risk_level") == "High")
+    check("case updated_at stamped", bool((get_case(con, "case-1") or {}).get("updated_at")))
+    add_case_log(con, "case-1", "Signal", "called, ok")
+    logs = list_case_logs(con, "case-1")
+    check("case log added + last_contacted bumped",
+          len(logs) == 1 and bool(get_case(con, "case-1")["last_contacted_at"]))
+    delete_case(con, "case-1")
+    check("case soft-deleted (hidden, tombstoned)",
+          get_case(con, "case-1") is None
+          and con.execute("SELECT deleted_at FROM support_cases WHERE id='case-1'").fetchone()["deleted_at"] is not None
+          and list_case_logs(con, "case-1") == [])
+    # tasks CRUD + toggle
+    upsert_task(con, {"id": "task-1", "title": "Call embassy", "priority": "Urgent",
+                      "due_date": "2020-01-01", "status": "Open"})
+    check("task overdue detection", case_overdue({"last_contacted_at": "2020-01-01T00:00:00Z", "check_in_days": 7}) is True)
+    toggle_task(con, "task-1", "Done")
+    check("task toggle", [t for t in list_tasks(con) if t["id"] == "task-1"][0]["status"] == "Done")
+    # LWW sync for each new table with mocked REST
+    _fake2 = {}
+    _pushed2 = []
+    sync_engine.rest_select_all = lambda cfg, token, table, since=None: list(_fake2.get(table, []))
+    sync_engine.rest_upsert = lambda cfg, token, table, rws: _pushed2.extend((table, r) for r in rws)
+    try:
+        cfg = {"SUPABASE_URL": "https://fake", "SUPABASE_ANON_KEY": "k",
+               "SUPABASE_EMAIL": "e", "SUPABASE_PASSWORD": "p"}
+        ok_all = True
+        for t, cols, sample in [
+            ("support_cases", CASE_COLUMNS, {"id": "sc-1", "journalist_name": "A"}),
+            ("case_logs", LOG_COLUMNS, {"id": "cl-1", "case_id": "sc-1", "summary": "x"}),
+            ("contacts_journalists", CJ_COLUMNS, {"id": "cj-1", "name": "J"}),
+            ("contacts_partners", CP_COLUMNS, {"id": "cp-1", "org_name": "NGO"}),
+            ("tasks", TASK_COLUMNS, {"id": "tk-1", "title": "T", "status": "Open"}),
+        ]:
+            con.execute("INSERT OR REPLACE INTO %s (id, updated_at, deleted_at) VALUES (?, ?, NULL)"
+                        % t, (sample["id"], "2026-02-01T00:00:00.000Z"))
+            r = sync_engine.sync_table(con, cfg, "tok", t, None)
+            pushed_ids = [p[1]["id"] for p in _pushed2 if p[0] == t]
+            if r["pushed"] < 1 or sample["id"] not in pushed_ids:
+                ok_all = False
+            _fake2[t] = [{**sample, "updated_at": "2026-02-02T00:00:00.000Z", "deleted_at": None}]
+            _pushed2.clear()
+            r = sync_engine.sync_table(con, cfg, "tok", t, None)
+            row = con.execute("SELECT updated_at FROM %s WHERE id=?" % t, (sample["id"],)).fetchone()
+            if r["pulled"] < 1 or row["updated_at"] != "2026-02-02T00:00:00.000Z":
+                ok_all = False
+            con.execute("DELETE FROM %s WHERE id=?" % t, (sample["id"],))
+        check("phase4 LWW sync push+pull all 5 tables", ok_all)
+        check("sync_engine syncs 9 tables", len(sync_engine.TABLES) == 9)
+    finally:
+        sync_engine.rest_select_all, sync_engine.rest_upsert = _orig_sel, _orig_up
         con.commit()
     ok = all(c for _, c in results)
     lines = [("PASS " if passed else "FAIL ") + name for name, passed in results]
@@ -2815,16 +3148,16 @@ def build_gui():
             # auto-sizing pill: width computed from the label length (CTk cannot
             # auto-size with width=None), so every label shows its full text
             idx = len(self._btns)
-            btn = ctk.CTkButton(self.bar, text=name, border_width=0, corner_radius=17,
+            btn = ctk.CTkButton(self.bar, text=name, border_width=0, corner_radius=16,
                                 bg_color=(T2("card") if self._bare else ("#EAE8E3", "#1E2329")),
                                 font=FONT_UI,
-                                width=max(110, 9 * len(name) + 64), height=34,
+                                width=max(92, int(7.5 * len(name)) + 40), height=32,
                                 command=lambda n=name: self.set(n))
             if self._per_row:
                 # wrapping grid (e.g. 2 rows of 5 chart pills) - nothing off-screen
                 btn.grid(row=idx // self._per_row, column=idx % self._per_row, padx=4, pady=3)
             else:
-                btn.pack(side="left", padx=3, pady=3)
+                btn.pack(side="left", padx=2, pady=2)
             page = ctk.CTkFrame(self.body, fg_color="transparent")
             self._btns[name] = btn
             self._pages[name] = page
@@ -3969,6 +4302,372 @@ def build_gui():
             self.configure(fg_color=T2("page"))
             apply_theme_to(self)
 
+    class CaseDialog(ctk.CTkToplevel):
+        """Phase 4: case detail/edit modal - situation & risk, check-in cadence,
+        support checklist, linked partners, live recent incidents, check-in log,
+        and one-click briefing generation to the clipboard."""
+
+        def __init__(self, app, case=None):
+            super().__init__(app)
+            self.app = app
+            self.case = case
+            self.configure(fg_color=PAGE_BG)
+            apply_icon(self)
+            self.title((ui_s("Edit") + " Case") if case else ui_s("Add case"))
+            self.geometry("760x680")
+            self.minsize(680, 560)
+            body = ctk.CTkScrollableFrame(self, fg_color=T2("page"))
+            body._mpt_role = "pagebg"
+            body.pack(fill="both", expand=True, padx=12, pady=12)
+            card = ctk.CTkFrame(body, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
+            card._mpt_role = "card"
+            card.pack(fill="x")
+            c = case or {}
+            pad = dict(padx=14, pady=4, anchor="w")
+
+            def field(label, widget):
+                ctk.CTkLabel(card, text=ui_s(label), text_color=T2("ink_soft"),
+                             font=FONT_UI, anchor="w").pack(**pad)
+                widget.pack(fill="x", padx=14, pady=(0, 6))
+
+            self.e_name = ctk.CTkEntry(card, height=32, font=FONT_UI)
+            self.e_name.insert(0, c.get("journalist_name") or "")
+            field("Name", self.e_name)
+            self.e_outlet = ctk.CTkEntry(card, height=32, font=FONT_UI)
+            self.e_outlet.insert(0, c.get("outlet") or "")
+            field("Outlet", self.e_outlet)
+            self.e_role = ctk.CTkEntry(card, height=32, font=FONT_UI)
+            self.e_role.insert(0, c.get("role") or "")
+            field("Role", self.e_role)
+            self.e_city = ctk.CTkEntry(card, height=32, font=FONT_UI)
+            self.e_city.insert(0, c.get("state_city") or "")
+            field("State / City", self.e_city)
+
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x", padx=14, pady=4)
+            ctk.CTkLabel(row, text=ui_s("Risk level"), text_color=T2("ink_soft"),
+                         font=FONT_UI).pack(side="left", padx=(0, 8))
+            self.risk_var = tk.StringVar(value=c.get("risk_level") or "Monitoring")
+            ctk.CTkOptionMenu(row, variable=self.risk_var, values=RISK_LEVELS,
+                              width=140, height=30, font=FONT_UI).pack(side="left", padx=(0, 16))
+            ctk.CTkLabel(row, text=ui_s("Check-in (days)"), text_color=T2("ink_soft"),
+                         font=FONT_UI).pack(side="left", padx=(0, 8))
+            self.chk_var = tk.StringVar(value=str(c.get("check_in_days") or 14))
+            ctk.CTkOptionMenu(row, variable=self.chk_var,
+                              values=[str(x) for x in CHECK_IN_OPTIONS],
+                              width=90, height=30, font=FONT_UI).pack(side="left")
+
+            self.e_summary = ctk.CTkTextbox(card, height=64, font=FONT_UI)
+            self.e_summary.insert("1.0", c.get("situation_summary") or "")
+            field("Situation summary", self.e_summary)
+
+            # support checklist: one row per category (status dropdown + note)
+            ctk.CTkLabel(card, text=ui_s("Support needs"), text_color=T2("ink"),
+                         font=FONT_UI_B, anchor="w").pack(**pad)
+            try:
+                needs = json.loads(c.get("support_needs_json") or "{}")
+            except Exception:
+                needs = {}
+            self.need_rows = {}
+            for cat in SUPPORT_CATEGORIES:
+                r = ctk.CTkFrame(card, fg_color="transparent")
+                r.pack(fill="x", padx=14, pady=2)
+                ctk.CTkLabel(r, text=cat, width=210, anchor="w", text_color=T2("ink_soft"),
+                             font=FONT_UI).pack(side="left")
+                st = tk.StringVar(value=(needs.get(cat) or {}).get("status") or "Needed")
+                ctk.CTkOptionMenu(r, variable=st, values=SUPPORT_STATUSES, width=120,
+                                  height=28, font=FONT_SM).pack(side="left", padx=6)
+                note = ctk.CTkEntry(r, height=28, font=FONT_SM, width=260,
+                                    placeholder_text=ui_s("Notes"))
+                note.insert(0, (needs.get(cat) or {}).get("note") or "")
+                note.pack(side="left", padx=6)
+                self.need_rows[cat] = (st, note)
+
+            # linked partner orgs
+            ctk.CTkLabel(card, text=ui_s("Linked partners"), text_color=T2("ink"),
+                         font=FONT_UI_B, anchor="w").pack(**pad)
+            try:
+                sel_pids = set(json.loads(c.get("partner_ids_json") or "[]"))
+            except Exception:
+                sel_pids = set()
+            self.partner_vars = {}
+            pbox = ctk.CTkFrame(card, fg_color="transparent")
+            pbox.pack(fill="x", padx=14, pady=(0, 6))
+            for p in list_contacts_partners(app.con):
+                v = tk.BooleanVar(value=p["id"] in sel_pids)
+                ctk.CTkCheckBox(pbox, text="%s (%s)" % (p.get("org_name") or "?", p.get("category") or ""),
+                                variable=v, font=FONT_UI, text_color=T2("ink_soft")).pack(anchor="w")
+                self.partner_vars[p["id"]] = v
+
+            # live recent incidents for this journalist name (clickable rows)
+            ctk.CTkLabel(card, text=ui_s("Recent Incidents"), text_color=T2("ink"),
+                         font=FONT_UI_B, anchor="w").pack(**pad)
+            self.inc_box = ctk.CTkFrame(card, fg_color="transparent")
+            self.inc_box.pack(fill="x", padx=14, pady=(0, 6))
+            self._reload_incidents()
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+            # check-in log
+            ctk.CTkLabel(card, text=ui_s("Check-in Log"), text_color=T2("ink"),
+                         font=FONT_UI_B, anchor="w").pack(**pad)
+            self.log_box = ctk.CTkFrame(card, fg_color="transparent")
+            self.log_box.pack(fill="x", padx=14)
+            if c.get("id"):
+                for lg in list_case_logs(app.con, c["id"])[:12]:
+                    ctk.CTkLabel(self.log_box, text="• %s · [%s] %s" % (
+                        (lg.get("logged_at") or "")[:16].replace("T", " "), lg.get("channel") or "",
+                        lg.get("summary") or ""), text_color=T2("ink_soft"), font=FONT_SM,
+                        anchor="w", justify="left", wraplength=660).pack(anchor="w")
+            lrow = ctk.CTkFrame(card, fg_color="transparent")
+            lrow.pack(fill="x", padx=14, pady=(4, 8))
+            self.log_channel = tk.StringVar(value="Signal")
+            ctk.CTkOptionMenu(lrow, variable=self.log_channel, values=LOG_CHANNELS,
+                              width=110, height=28, font=FONT_SM).pack(side="left", padx=(0, 6))
+            self.e_log = ctk.CTkEntry(lrow, height=28, font=FONT_SM, placeholder_text=ui_s("Log entry"))
+            self.e_log.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            ctk.CTkButton(lrow, text=ui_s("Add log"), width=90, height=28, corner_radius=14,
+                          font=FONT_SM_B, command=self._add_log).pack(side="left")
+
+            self.e_notes = ctk.CTkTextbox(card, height=56, font=FONT_UI)
+            self.e_notes.insert("1.0", c.get("notes") or "")
+            field("Notes", self.e_notes)
+
+            btns = ctk.CTkFrame(self, fg_color="transparent")
+            btns.pack(side="bottom", fill="x", padx=14, pady=10)
+            ctk.CTkButton(btns, text=ui_s("Generate Brief"), height=34, corner_radius=17,
+                          font=FONT_UI, command=self._brief).pack(side="left", padx=(0, 8))
+            ctk.CTkButton(btns, text=ui_s("Save"), height=34, corner_radius=17,
+                          font=FONT_UI_B, command=self._save).pack(side="left", padx=(0, 8))
+            ctk.CTkButton(btns, text=ui_s("Cancel"), height=34, corner_radius=17,
+                          font=FONT_UI, command=self.destroy).pack(side="right")
+            try:
+                self.grab_set()
+            except Exception:
+                pass
+
+        def _on_close(self):
+            try:
+                if getattr(self.app, "_form_on_saved", None) is self._reload_incidents:
+                    self.app._form_on_saved = None
+            except Exception:
+                pass
+            self.destroy()
+
+        def _reload_incidents(self):
+            """Rebuild the Recent Incidents rows (also called after an incident
+            edited via the stacked IncidentFormDialog is saved)."""
+            if not self.winfo_exists() or not self.inc_box.winfo_exists():
+                return
+            for w in self.inc_box.winfo_children():
+                w.destroy()
+            name = self.e_name.get().strip() or (self.case or {}).get("journalist_name") or ""
+            incs = case_incidents(self.app.con, name)
+            if not incs:
+                l = ctk.CTkLabel(self.inc_box, text="—", text_color=T2("muted"), font=FONT_SM, anchor="w")
+                l._mpt_role = "muted"
+                l.pack(anchor="w")
+                return
+            for r in incs[:8]:
+                self._incident_row(r)
+
+        def _incident_row(self, r):
+            row = ctk.CTkFrame(self.inc_box, fg_color="transparent", corner_radius=6)
+            row.pack(fill="x", pady=1)
+            link_fg = ("#0A66C2", "#70B5F9")
+            f_base = ("Segoe UI", 13, "bold")
+            f_hover = ("Segoe UI", 13, "bold", "underline")
+
+            def hover(on, _row=row, _l1=None):
+                _row.configure(fg_color=T2("sub") if on else "transparent")
+                if _l1 is not None:
+                    _l1.configure(font=f_hover if on else f_base)
+
+            def open_edit(_e, rid=r["id"]):
+                self.app._form_on_saved = self._reload_incidents
+                self.app.edit_record_by_id(rid)
+
+            line1 = ctk.CTkLabel(row, cursor="hand2", anchor="w", font=f_base, text_color=link_fg,
+                                 text="%s — %s (%s, %s)" % (r["date"], r["type"],
+                                                             r.get("state") or "", r.get("status") or ""))
+            line1.pack(anchor="w", padx=6, pady=(3, 0))
+            snippet = (r.get("notes") or "").strip().replace("\n", " ")
+            if len(snippet) > 140:
+                snippet = snippet[:137] + "…"
+            line2 = None
+            if snippet:
+                line2 = ctk.CTkLabel(row, text=snippet, font=FONT_SM, text_color=T2("muted"),
+                                     anchor="w", justify="left", wraplength=620)
+                line2._mpt_role = "muted"
+                line2.pack(anchor="w", padx=6, pady=(0, 3))
+            src = (r.get("source") or "").strip()
+            if src:
+                sl = ctk.CTkLabel(row, text=ui_s("Source ↗"), font=FONT_SM,
+                                  text_color=link_fg, cursor="hand2")
+                sl.pack(anchor="e", padx=6, pady=(0, 3))
+                sl.bind("<Button-1>", lambda _e, u=src: webbrowser.open(u) if _is_safe_web_url(u) else None)
+            for w in (row, line1) + ((line2,) if line2 else ()):
+                w.bind("<Enter>", lambda _e: hover(True, _l1=line1))
+                w.bind("<Leave>", lambda _e: hover(False, _l1=line1))
+            line1.bind("<Button-1>", open_edit)
+            row.bind("<Button-1>", open_edit)
+
+        def _add_log(self):
+            if not self.case or not self.case.get("id"):
+                return
+            s = self.e_log.get().strip()
+            if not s:
+                return
+            add_case_log(self.app.con, self.case["id"], self.log_channel.get(), s)
+            self.e_log.delete(0, "end")
+            self.app.refresh()
+            self.destroy()
+            CaseDialog(self.app, get_case(self.app.con, self.case["id"]))
+
+        def _brief(self):
+            c = self.case or {}
+            name = self.e_name.get().strip() or c.get("journalist_name") or ""
+            incs = case_incidents(self.app.con, name)
+            lines = [
+                "CASE BRIEF — %s" % name,
+                "Outlet: %s   Role: %s   Location: %s" % (
+                    self.e_outlet.get().strip(), self.e_role.get().strip(), self.e_city.get().strip()),
+                "Risk: %s   Check-in every %s days   Last contacted: %s" % (
+                    self.risk_var.get(), self.chk_var.get(), c.get("last_contacted_at") or "—"),
+                "",
+                "Situation: " + self.e_summary.get("1.0", "end").strip(),
+                "",
+                "Recent incidents (%d):" % len(incs),
+            ]
+            lines += ["  • %s — %s (%s, %s)" % (r["date"], r["type"], r.get("state") or "", r.get("status") or "")
+                      for r in incs[:10]]
+            lines.append("")
+            lines.append("Support needs:")
+            for cat in SUPPORT_CATEGORIES:
+                st, note = self.need_rows[cat]
+                if st.get() != "N/A":
+                    lines.append("  • %s: %s%s" % (cat, st.get(), (" — " + note.get().strip()) if note.get().strip() else ""))
+            pnames = [p.get("org_name") for p in list_contacts_partners(self.app.con)
+                      if self.partner_vars.get(p["id"]) and self.partner_vars[p["id"]].get()]
+            lines.append("")
+            lines.append("Partners: " + (", ".join(pnames) if pnames else "—"))
+            logs = list_case_logs(self.app.con, c["id"])[:5] if c.get("id") else []
+            lines.append("Latest log: " + (("%s [%s] %s" % (logs[0]["logged_at"][:16], logs[0]["channel"], logs[0]["summary"])) if logs else "—"))
+            text = "\n".join(lines)
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            messagebox.showinfo(ui_s("Generate Brief"), ui_s("Brief copied to clipboard."))
+
+        def _save(self):
+            try:
+                needs = {cat: {"status": st.get(), "note": note.get().strip()}
+                         for cat, (st, note) in self.need_rows.items()}
+                pids = [pid for pid, v in self.partner_vars.items() if v.get()]
+                rec = {
+                    "id": (self.case or {}).get("id") or new_id(),
+                    "journalist_name": self.e_name.get().strip(),
+                    "outlet": self.e_outlet.get().strip(),
+                    "role": self.e_role.get().strip(),
+                    "state_city": self.e_city.get().strip(),
+                    "risk_level": self.risk_var.get(),
+                    "situation_summary": self.e_summary.get("1.0", "end").strip(),
+                    "check_in_days": int(self.chk_var.get() or 14),
+                    "last_contacted_at": (self.case or {}).get("last_contacted_at") or "",
+                    "support_needs_json": json.dumps(needs, ensure_ascii=False),
+                    "partner_ids_json": json.dumps(pids),
+                    "notes": self.e_notes.get("1.0", "end").strip(),
+                }
+                upsert_case(self.app.con, rec)
+                self.app.refresh()
+                self.destroy()
+            except Exception as exc:
+                messagebox.showerror(ui_s("Save"), str(exc))
+
+        def apply_theme(self):
+            self.configure(fg_color=T2("page"))
+            apply_theme_to(self)
+
+    class ContactDialog(ctk.CTkToplevel):
+        """Phase 4: generic add/edit modal for contacts_journalists and
+        contacts_partners (field list depends on kind)."""
+
+        def __init__(self, app, kind, rec=None):
+            super().__init__(app)
+            self.app = app
+            self.kind = kind          # "journalists" | "partners"
+            self.rec = rec or {}
+            self.configure(fg_color=PAGE_BG)
+            apply_icon(self)
+            self.title((ui_s("Edit") + " ") + (ui_s("Journalists") if kind == "journalists" else ui_s("Partners & Stakeholders")))
+            self.geometry("560x620")
+            self.minsize(500, 480)
+            body = ctk.CTkScrollableFrame(self, fg_color=T2("page"))
+            body._mpt_role = "pagebg"
+            body.pack(fill="both", expand=True, padx=12, pady=12)
+            card = ctk.CTkFrame(body, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
+            card._mpt_role = "card"
+            card.pack(fill="x")
+            if kind == "journalists":
+                fields = [("Name", "name", "e"), ("Outlet", "outlet", "e"), ("Role", "role", "e"),
+                          ("State / City", "state_city", "e"), ("Phone / Signal", "phone_handle", "e"),
+                          ("Email", "email", "e"), ("Emergency contact", "emergency_contact", "e"),
+                          ("Languages", "languages", "e")]
+                combo = ("Channel", "preferred_channel", LOG_CHANNELS)
+            else:
+                fields = [("Org name", "org_name", "e"), ("Contact person", "contact_person", "e"),
+                          ("Email", "email", "e"), ("Phone / Signal", "phone_signal", "e"),
+                          ("Focus area", "focus_area", "e")]
+                combo = ("Category", "category", PARTNER_CATEGORIES)
+            self.entries = {}
+            for label, key, _ in fields:
+                ctk.CTkLabel(card, text=ui_s(label), text_color=T2("ink_soft"),
+                             font=FONT_UI, anchor="w").pack(anchor="w", padx=14, pady=(6, 0))
+                e = ctk.CTkEntry(card, height=32, font=FONT_UI)
+                e.insert(0, self.rec.get(key) or "")
+                e.pack(fill="x", padx=14, pady=(0, 2))
+                self.entries[key] = e
+            label, key, values = combo
+            ctk.CTkLabel(card, text=ui_s(label), text_color=T2("ink_soft"),
+                         font=FONT_UI, anchor="w").pack(anchor="w", padx=14, pady=(6, 0))
+            self.combo_var = tk.StringVar(value=self.rec.get(key) or values[0])
+            ctk.CTkOptionMenu(card, variable=self.combo_var, values=values,
+                              height=30, font=FONT_UI).pack(fill="x", padx=14, pady=(0, 2))
+            self.entries[key] = self.combo_var
+            ctk.CTkLabel(card, text=ui_s("Notes"), text_color=T2("ink_soft"),
+                         font=FONT_UI, anchor="w").pack(anchor="w", padx=14, pady=(6, 0))
+            self.e_notes = ctk.CTkTextbox(card, height=90, font=FONT_UI)
+            self.e_notes.insert("1.0", self.rec.get("notes") or "")
+            self.e_notes.pack(fill="x", padx=14, pady=(0, 8))
+            btns = ctk.CTkFrame(self, fg_color="transparent")
+            btns.pack(side="bottom", fill="x", padx=14, pady=10)
+            ctk.CTkButton(btns, text=ui_s("Save"), height=34, corner_radius=17,
+                          font=FONT_UI_B, command=self._save).pack(side="left", padx=(0, 8))
+            ctk.CTkButton(btns, text=ui_s("Cancel"), height=34, corner_radius=17,
+                          font=FONT_UI, command=self.destroy).pack(side="right")
+            try:
+                self.grab_set()
+            except Exception:
+                pass
+
+        def _save(self):
+            try:
+                rec = {"id": self.rec.get("id") or new_id(), "notes": self.e_notes.get("1.0", "end").strip()}
+                for k, v in self.entries.items():
+                    rec[k] = v.get() if not isinstance(v, tk.Entry) else v.get()
+                if self.kind == "journalists":
+                    upsert_contact_journalist(self.app.con, rec)
+                else:
+                    upsert_contact_partner(self.app.con, rec)
+                self.app.refresh()
+                self.destroy()
+            except Exception as exc:
+                messagebox.showerror(ui_s("Save"), str(exc))
+
+        def apply_theme(self):
+            self.configure(fg_color=T2("page"))
+            apply_theme_to(self)
+
     class App(ctk.CTk):
         GROUP_BY = [("State", "state"), ("Attack type", "type"), ("Year", "year"),
                     ("Perpetrator", "perpetrator"), ("Verification status", "status"),
@@ -4011,10 +4710,17 @@ def build_gui():
             self.tab_records = self.tabs.add("Records")
             self.tab_overview = self.tabs.add("Overview")
             self.tab_journalists = self.tabs.add("Journalists")
+            # Phase 4 (v3.0.0): case management, directory, action queue
+            self.tab_cases = self.tabs.add("Cases")
+            self.tab_directory = self.tabs.add("Directory")
+            self.tab_actions = self.tabs.add("Actions")
             self._build_stats()   # metrics strip on Records top; dossier card on Journalists right
             self._build_records_tab()
             self._build_overview_tab()
             self._build_journalists_tab()
+            self._build_cases_tab()
+            self._build_directory_tab()
+            self._build_actions_tab()
             self.tabs.command = self._on_main_tab   # lazy-build charts on first Overview visit
             scale_ctk_fonts(self, base_px=13, small_px=12, small=self.small)
             self.banner_title.configure(font=FONT_H1)
@@ -4379,8 +5085,13 @@ def build_gui():
             if summary["pulled"] > 0:
                 self.refresh()   # records, journalists, KPIs, overview dirty flags
             if not silent:
-                messagebox.showinfo(ui_s("Sync complete"),
-                                    ui_s("Pushed %d, pulled %d.") % (summary["pushed"], summary["pulled"]))
+                msg = ui_s("Pushed %d, pulled %d.") % (summary["pushed"], summary["pulled"])
+                errs = summary.get("errors") or {}
+                if errs:
+                    msg += "\n\nSkipped: " + "; ".join("%s (%s)" % (t, m) for t, m in errs.items())
+                    if not summary.get("watermark_advanced", True):
+                        msg += "\n(last-sync watermark kept - next sync will retry)"
+                messagebox.showinfo(ui_s("Sync complete"), msg)
 
         def open_sync_settings(self, message=None):
             SyncSettingsDialog(self, message=message)
@@ -4407,29 +5118,30 @@ def build_gui():
             self.banner_title._mpt_role = "ink"
             self.banner_title._mpt_keep_font = True
             self.banner_title.pack(side="left", padx=(0, 8))
-            # center-left: main tab nav buttons live here (PillTabs.bar is re-packed in __init__)
+            # center-left: main tab nav buttons live here (PillTabs.bar is re-packed in __init__).
+            # NOTE: nav_slot + search are CREATED here but PACKED at the very end of
+            # _build_header, AFTER all right-side controls - Tk pack reserves space in
+            # packing order, so packing right-side first guarantees they never clip.
             self.nav_slot = ctk.CTkFrame(bar, fg_color="transparent")
-            self.nav_slot.pack(side="left", padx=(6, 4))
-            # pill-shaped global search bar
-            self.q = ctk.CTkEntry(bar, placeholder_text=ui_s("Search..."), width=200, height=34,
-                                 corner_radius=17, border_width=1, border_color=T2("border"),
+            # pill-shaped global search bar (narrower so 6 tabs + right controls fit)
+            self.q = ctk.CTkEntry(bar, placeholder_text=ui_s("Search..."), width=170, height=32,
+                                 corner_radius=16, border_width=1, border_color=T2("border"),
                                  font=FONT_UI)
-            self.q.pack(side="left", padx=(8, 6))
             self.q.bind("<KeyRelease>", lambda _e: self._debounce(120, "search", self.refresh_table))
             self.small += [self.q]
             # right: EN|ES pills, dark/light switch, flag chip
             try:
                 from customtkinter import CTkImage
                 # both variants pre-generated once (disk-cached after first render)
-                self.flag_img_dark = CTkImage(light_image=render_header_flag("dark"), size=(300, 42))
-                self.flag_img_light = CTkImage(light_image=render_header_flag("light"), size=(300, 42))
+                self.flag_img_dark = CTkImage(light_image=render_header_flag("dark"), size=(220, 31))
+                self.flag_img_light = CTkImage(light_image=render_header_flag("light"), size=(220, 31))
                 self._flag_imgs = {"dark": self.flag_img_dark, "light": self.flag_img_light}
-                flag_chip = ctk.CTkFrame(bar, fg_color=T2("card"), width=300, height=56, corner_radius=0)
+                flag_chip = ctk.CTkFrame(bar, fg_color=T2("card"), width=220, height=56, corner_radius=0)
                 flag_chip._mpt_role = "card"
                 flag_chip.pack(side="right")
                 flag_chip.pack_propagate(False)
                 self._flag_lbl = ctk.CTkLabel(flag_chip, text="", image=self._flag_imgs[THEME_MODE[0]],
-                                              width=300, height=42)
+                                              width=220, height=31)
                 self._flag_lbl.pack(expand=True)
             except Exception:
                 pass
@@ -4464,6 +5176,11 @@ def build_gui():
                                               corner_radius=15, font=FONT_SM_B,
                                               command=self.open_sync_settings)
             self.sync_cfg_btn.pack(side="right", padx=(0, 8))
+            # NOW pack the expanding center elements (tabs + search) last, so the
+            # right-side controls (flag, dark mode, EN/ES, Sync, gear) were already
+            # reserved space from the right edge and can never be clipped off-screen
+            self.nav_slot.pack(side="left", padx=(6, 4))
+            self.q.pack(side="left", padx=(8, 6))
 
         # ----- metrics strip (top of Records) + quick dossiers (right of Journalists) -----
         def _build_stats(self):
@@ -5161,6 +5878,383 @@ def build_gui():
             else:
                 self._dirty_overview = True   # lazy: redraw on first Overview click
 
+        # ----- Phase 4 (v3.0.0): Cases tab -----
+        def _build_cases_tab(self):
+            tab = self.tab_cases
+            top = ctk.CTkFrame(tab, fg_color="transparent")
+            top.pack(fill="x", pady=(0, 6))
+            self.case_q = ctk.CTkEntry(top, placeholder_text=ui_s("Search cases..."),
+                                       width=220, height=32, corner_radius=16, font=FONT_UI)
+            self.case_q.pack(side="left", padx=(0, 8))
+            self.case_q.bind("<KeyRelease>", lambda _e: self._debounce(120, "cases", self.refresh_cases))
+            ctk.CTkButton(top, text=ui_s("Add case"), height=32, corner_radius=16,
+                          font=FONT_UI_B, command=lambda: CaseDialog(self, None)).pack(side="left")
+            self.cases_count = ctk.CTkLabel(top, text="", text_color=T2("muted"), font=FONT_SM)
+            self.cases_count._mpt_role = "muted"
+            self.cases_count.pack(side="left", padx=12)
+            self.cases_scroll = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+            self.cases_scroll.pack(fill="both", expand=True)
+
+        def refresh_cases(self):
+            sc = getattr(self, "cases_scroll", None)
+            if sc is None:
+                return
+            for w in sc.winfo_children():
+                w.destroy()
+            q = (self.case_q.get().strip().lower() if getattr(self, "case_q", None) else "")
+            cases = [c for c in list_cases(self.con)
+                     if not q or q in _norm(" ".join(str(c.get(k) or "") for k in
+                                                      ("journalist_name", "outlet", "state_city", "situation_summary", "notes")))]
+            cases.sort(key=lambda c: (RISK_ORDER.get(c.get("risk_level") or "Monitoring", 9),
+                                      not case_overdue(c), c.get("last_contacted_at") or ""))
+            if not cases:
+                l = ctk.CTkLabel(sc, text=ui_s("No cases yet."), text_color=T2("muted"), font=FONT_UI)
+                l._mpt_role = "muted"
+                l.pack(pady=20)
+            for c in cases:
+                self._case_card(sc, c)
+            n = sum(1 for c in cases if case_overdue(c))
+            self.cases_count.configure(text="%d %s" % (n, ui_s("overdue")))
+
+        def _case_card(self, parent, c):
+            card = ctk.CTkFrame(parent, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
+            card._mpt_role = "card"
+            card.pack(fill="x", pady=4, padx=2)
+            hdr = ctk.CTkFrame(card, fg_color="transparent")
+            hdr.pack(fill="x", padx=12, pady=(8, 2))
+            nm = ctk.CTkLabel(hdr, text=c.get("journalist_name") or "(?)",
+                              font=("Georgia", 15, "bold"), text_color=T2("ink"))
+            nm._mpt_role = "ink"; nm._mpt_keep_font = True
+            nm.pack(side="left")
+            risk = c.get("risk_level") or "Monitoring"
+            pill = ctk.CTkLabel(hdr, text=risk, fg_color=RISK_COLORS.get(risk, "#475569"),
+                                text_color="white", corner_radius=10, padx=10, pady=3, font=FONT_SM_B)
+            pill.pack(side="right")
+            meta = " · ".join(x for x in (c.get("outlet"), c.get("role"), c.get("state_city")) if x)
+            if meta:
+                m = ctk.CTkLabel(card, text=meta, text_color=T2("muted"), font=FONT_SM, anchor="w")
+                m._mpt_role = "muted"; m.pack(fill="x", padx=12)
+            if c.get("situation_summary"):
+                s = ctk.CTkLabel(card, text=c["situation_summary"], text_color=T2("ink_soft"),
+                                 font=FONT_UI, anchor="w", justify="left", wraplength=980)
+                s._mpt_role = "soft"; s.pack(fill="x", padx=12, pady=(2, 0))
+            incs = case_incidents(self.con, c.get("journalist_name") or "")
+            latest = ("%s — %s" % (incs[0]["date"], incs[0]["type"])) if incs else "—"
+            overdue = case_overdue(c)
+            lc = c.get("last_contacted_at") or ""
+            lc_txt = "%s: %s%s" % (ui_s("Last contacted"), lc[:10] or "—", ("  (%s)" % ui_s("overdue")) if overdue else "")
+            info = ctk.CTkLabel(card, text="%s: %d · %s   |   %s   |   %s: %s" % (
+                ui_s("Incidents"), len(incs), latest, lc_txt, ui_s("Support needs"), support_summary(c)),
+                text_color=("#E11D48" if overdue else T2("muted")), font=FONT_SM, anchor="w")
+            info._mpt_role = "muted" if not overdue else "kill"
+            info.pack(fill="x", padx=12, pady=(2, 0))
+            btns = ctk.CTkFrame(card, fg_color="transparent")
+            btns.pack(fill="x", padx=12, pady=(4, 8))
+            ctk.CTkButton(btns, text=ui_s("Open"), height=28, corner_radius=14, width=90,
+                          font=FONT_SM_B, command=lambda cid=c["id"]: CaseDialog(self, get_case(self.con, cid))
+                          ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(btns, text=ui_s("Delete"), height=28, corner_radius=14, width=90,
+                          font=FONT_SM, text_color="#9E1B32",
+                          command=lambda cid=c["id"]: self._delete_case(cid)).pack(side="left")
+
+        def _delete_case(self, cid):
+            c = get_case(self.con, cid)
+            if not c:
+                return
+            if not messagebox.askyesno(ui_s("Delete"), ui_s("Delete") + " case '%s'?" % (c.get("journalist_name") or cid)):
+                return
+            delete_case(self.con, cid)
+            self.refresh()
+
+        # ----- Phase 4: Directory tab (Journalists | Partners & Stakeholders) -----
+        def _build_directory_tab(self):
+            tab = self.tab_directory
+            self.dir_mode = "journalists"
+            top = ctk.CTkFrame(tab, fg_color="transparent")
+            top.pack(fill="x", pady=(0, 6))
+            seg = ctk.CTkFrame(top, fg_color=("#EAE8E3", "#1E2329"), bg_color=T2("page"),
+                               corner_radius=17)
+            seg.pack(side="left", padx=(0, 8))
+            self.dir_btns = {}
+            for key, label in (("journalists", "Journalists"), ("partners", "Partners & Stakeholders")):
+                b = ctk.CTkButton(seg, text=ui_s(label), height=30, corner_radius=15,
+                                  border_width=0, bg_color=("#EAE8E3", "#1E2329"),
+                                  font=FONT_UI, command=lambda k=key: self._set_dir_mode(k))
+                b.pack(side="left", padx=2, pady=2)
+                self.dir_btns[key] = b
+            self._style_dir_btns()
+            self.dir_q = ctk.CTkEntry(top, placeholder_text=ui_s("Search contacts..."),
+                                      width=220, height=32, corner_radius=16, font=FONT_UI)
+            self.dir_q.pack(side="left", padx=(0, 8))
+            self.dir_q.bind("<KeyRelease>", lambda _e: self._debounce(120, "dir", self.refresh_directory))
+            self.dir_add = ctk.CTkButton(top, text=ui_s("Add contact"), height=32, corner_radius=16,
+                                         font=FONT_UI_B, command=self._dir_add)
+            self.dir_add.pack(side="left")
+            self.dir_scroll = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+            self.dir_scroll.pack(fill="both", expand=True)
+
+        def _style_dir_btns(self):
+            for k, b in self.dir_btns.items():
+                on = (k == self.dir_mode)
+                b.configure(fg_color=("#881337" if on else "transparent"),
+                            text_color=("white" if on else T2("ink_soft")))
+
+        def _set_dir_mode(self, k):
+            self.dir_mode = k
+            self._style_dir_btns()
+            self.refresh_directory()
+
+        def _dir_add(self):
+            ContactDialog(self, self.dir_mode, None)
+
+        def refresh_directory(self):
+            sc = getattr(self, "dir_scroll", None)
+            if sc is None:
+                return
+            for w in sc.winfo_children():
+                w.destroy()
+            q = _norm(self.dir_q.get().strip()) if getattr(self, "dir_q", None) else ""
+            if self.dir_mode == "journalists":
+                rows = list_contacts_journalists(self.con)
+                rows = [r for r in rows if not q or q in _norm(" ".join(str(r.get(k) or "") for k in
+                             ("name", "outlet", "state_city", "email", "phone_handle", "notes")))]
+                if not rows:
+                    l = ctk.CTkLabel(sc, text=ui_s("No contacts yet."), text_color=T2("muted"), font=FONT_UI)
+                    l._mpt_role = "muted"; l.pack(pady=20)
+                for r in rows:
+                    self._contact_card(sc, r, "journalists")
+            else:
+                rows = list_contacts_partners(self.con)
+                rows = [r for r in rows if not q or q in _norm(" ".join(str(r.get(k) or "") for k in
+                             ("org_name", "category", "contact_person", "focus_area", "email", "notes")))]
+                if not rows:
+                    l = ctk.CTkLabel(sc, text=ui_s("No contacts yet."), text_color=T2("muted"), font=FONT_UI)
+                    l._mpt_role = "muted"; l.pack(pady=20)
+                for r in rows:
+                    self._contact_card(sc, r, "partners")
+
+        def _contact_card(self, parent, r, kind):
+            card = ctk.CTkFrame(parent, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
+            card._mpt_role = "card"
+            card.pack(fill="x", pady=4, padx=2)
+            hdr = ctk.CTkFrame(card, fg_color="transparent")
+            hdr.pack(fill="x", padx=12, pady=(8, 2))
+            title = r.get("name") if kind == "journalists" else r.get("org_name")
+            nm = ctk.CTkLabel(hdr, text=title or "(?)", font=("Georgia", 15, "bold"), text_color=T2("ink"))
+            nm._mpt_role = "ink"; nm._mpt_keep_font = True
+            nm.pack(side="left")
+            if kind == "partners":
+                pill = ctk.CTkLabel(hdr, text=r.get("category") or "", fg_color=T2("pill"),
+                                    text_color=T2("ink"), corner_radius=10, padx=10, pady=3, font=FONT_SM_B)
+                pill._mpt_role = "pill"
+                pill.pack(side="right")
+            meta_parts = [r.get("outlet"), r.get("role"), r.get("state_city")] if kind == "journalists" \
+                else [r.get("contact_person"), r.get("focus_area"), r.get("category")]
+            meta = " · ".join(x for x in meta_parts if x)
+            if meta:
+                m = ctk.CTkLabel(card, text=meta, text_color=T2("muted"), font=FONT_SM, anchor="w")
+                m._mpt_role = "muted"; m.pack(fill="x", padx=12)
+            contact_line = " · ".join(x for x in (r.get("phone_handle") or r.get("phone_signal"),
+                                                  r.get("email"), r.get("emergency_contact")) if x)
+            if contact_line:
+                cl = ctk.CTkLabel(card, text=contact_line, text_color=T2("muted"), font=FONT_SM, anchor="w")
+                cl._mpt_role = "muted"; cl.pack(fill="x", padx=12)
+            btns = ctk.CTkFrame(card, fg_color="transparent")
+            btns.pack(fill="x", padx=12, pady=(4, 8))
+            if kind == "journalists":
+                ctk.CTkButton(btns, text=ui_s("Open Case"), height=28, corner_radius=14, width=100,
+                              font=FONT_SM_B, command=lambda nm2=r.get("name"): self._open_case_for(nm2)
+                              ).pack(side="left", padx=(0, 6))
+                ctk.CTkButton(btns, text=ui_s("View Dossier"), height=28, corner_radius=14, width=110,
+                              font=FONT_SM, command=lambda nm2=r.get("name"): self.open_case_file_by_name(nm2 or "")
+                              ).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(btns, text=ui_s("Edit"), height=28, corner_radius=14, width=80,
+                          font=FONT_SM, command=lambda k=kind, rid=r["id"]: ContactDialog(
+                              self, k, get_contact_journalist(self.con, rid) if k == "journalists"
+                              else get_contact_partner(self.con, rid))).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(btns, text=ui_s("Delete"), height=28, corner_radius=14, width=80,
+                          font=FONT_SM, text_color="#9E1B32",
+                          command=lambda k=kind, rid=r["id"]: self._delete_contact(k, rid)).pack(side="left")
+
+        def _open_case_for(self, name):
+            if not name:
+                return
+            existing = [c for c in list_cases(self.con) if (c.get("journalist_name") or "") == name]
+            if existing:
+                CaseDialog(self, existing[0])
+            else:
+                CaseDialog(self, {"journalist_name": name})
+
+        def _delete_contact(self, kind, rid):
+            if not messagebox.askyesno(ui_s("Delete"), ui_s("Delete") + "?"):
+                return
+            if kind == "journalists":
+                delete_contact_journalist(self.con, rid)
+            else:
+                delete_contact_partner(self.con, rid)
+            self.refresh()
+
+        # ----- Phase 4: Actions tab (task / urgent queue) -----
+        def _build_actions_tab(self):
+            tab = self.tab_actions
+            add = ctk.CTkFrame(tab, fg_color=T2("card"), corner_radius=10,
+                               border_width=1, border_color=T2("border"))
+            add._mpt_role = "card"
+            add.pack(fill="x", pady=(0, 6))
+            self.t_title = ctk.CTkEntry(add, placeholder_text=ui_s("Title"), width=240,
+                                        height=32, corner_radius=8, font=FONT_UI)
+            self.t_title.pack(side="left", padx=(10, 6), pady=8)
+            cases = list_cases(self.con)
+            self.t_case = ctk.CTkOptionMenu(add, values=[ui_s("(none)")] + [c.get("journalist_name") or c["id"] for c in cases],
+                                            width=150, height=32, font=FONT_SM)
+            self.t_case.pack(side="left", padx=6, pady=8)
+            partners = list_contacts_partners(self.con)
+            self.t_partner = ctk.CTkOptionMenu(add, values=[ui_s("(none)")] + [p.get("org_name") or p["id"] for p in partners],
+                                               width=150, height=32, font=FONT_SM)
+            self.t_partner.pack(side="left", padx=6, pady=8)
+            self.t_prio = ctk.CTkOptionMenu(add, values=TASK_PRIORITIES, width=100,
+                                            height=32, font=FONT_SM)
+            cset(self.t_prio, "Normal")
+            self.t_prio.pack(side="left", padx=6, pady=8)
+            self.t_due = ctk.CTkEntry(add, placeholder_text="YYYY-MM-DD", width=110,
+                                      height=32, corner_radius=8, font=FONT_SM)
+            self.t_due.pack(side="left", padx=6, pady=8)
+            ctk.CTkButton(add, text=ui_s("Add task"), height=32, corner_radius=16,
+                          font=FONT_UI_B, command=self._add_task).pack(side="left", padx=8, pady=8)
+            # filter pills
+            filt = ctk.CTkFrame(tab, fg_color="transparent")
+            filt.pack(fill="x", pady=(0, 4))
+            self.task_filter = "All Open"
+            self.task_filter_btns = {}
+            for f in TASK_FILTERS:
+                b = ctk.CTkButton(filt, text=ui_s(f), height=28, corner_radius=14, border_width=0,
+                                  bg_color=T2("page"), font=FONT_SM,
+                                  command=lambda ff=f: self._set_task_filter(ff))
+                b.pack(side="left", padx=(0, 4))
+                self.task_filter_btns[f] = b
+            self._style_task_filters()
+            self.tasks_scroll = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+            self.tasks_scroll.pack(fill="both", expand=True)
+
+        def _style_task_filters(self):
+            for f, b in self.task_filter_btns.items():
+                on = (f == self.task_filter)
+                b.configure(fg_color=("#881337" if on else T2("page")),
+                            text_color=("white" if on else T2("ink_soft")))
+
+        def _set_task_filter(self, f):
+            self.task_filter = f
+            self._style_task_filters()
+            self.refresh_actions()
+
+        def _add_task(self):
+            title = self.t_title.get().strip()
+            if not title:
+                return
+            cases = list_cases(self.con)
+            case_name = self.t_case.get()
+            cid = ""
+            for c in cases:
+                if (c.get("journalist_name") or c["id"]) == case_name:
+                    cid = c["id"]
+                    break
+            partners = list_contacts_partners(self.con)
+            pname = self.t_partner.get()
+            pid = ""
+            for p in partners:
+                if (p.get("org_name") or p["id"]) == pname:
+                    pid = p["id"]
+                    break
+            upsert_task(self.con, {"id": new_id(), "title": title, "case_id": cid,
+                                   "partner_id": pid, "priority": self.t_prio.get(),
+                                   "due_date": self.t_due.get().strip(), "status": "Open", "notes": ""})
+            self.t_title.delete(0, "end")
+            self.t_due.delete(0, "end")
+            self.refresh()
+
+        def refresh_actions(self):
+            sc = getattr(self, "tasks_scroll", None)
+            if sc is None:
+                return
+            for w in sc.winfo_children():
+                w.destroy()
+            today = date.today()
+            week = today + timedelta(days=7)
+            f = self.task_filter
+            tasks = list_tasks(self.con)
+            def keep(t):
+                due = t.get("due_date") or ""
+                try:
+                    d = date.fromisoformat(due) if due else None
+                except Exception:
+                    d = None
+                open_ = t.get("status") == "Open"
+                if f == "Done":
+                    return not open_
+                if not open_:
+                    return False
+                if f == "Overdue":
+                    return bool(d and d < today)
+                if f == "Today / Week":
+                    return bool(d and today <= d <= week)
+                if f == "Urgent":
+                    return t.get("priority") == "Urgent"
+                return True   # All Open
+            tasks = [t for t in tasks if keep(t)]
+            if not tasks:
+                l = ctk.CTkLabel(sc, text=ui_s("No tasks yet."), text_color=T2("muted"), font=FONT_UI)
+                l._mpt_role = "muted"; l.pack(pady=20)
+            for t in tasks:
+                self._task_row(sc, t, today)
+
+        def _task_row(self, parent, t, today):
+            card = ctk.CTkFrame(parent, fg_color=T2("card"), corner_radius=10,
+                                border_width=1, border_color=T2("border"))
+            card._mpt_role = "card"
+            card.pack(fill="x", pady=3, padx=2)
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=8)
+            done = t.get("status") == "Done"
+            var = tk.BooleanVar(value=done)
+            def _toggle(v=var, tid=t["id"]):
+                toggle_task(self.con, tid, "Done" if v.get() else "Open")
+                self.refresh()
+            ctk.CTkCheckBox(row, text="", variable=var, command=_toggle, width=28).pack(side="left", padx=(0, 8))
+            title = ctk.CTkLabel(row, text=t.get("title") or "(?)",
+                                 font=("Segoe UI", 13, "bold") if not done else FONT_UI,
+                                 text_color=T2("muted") if done else T2("ink"), anchor="w")
+            title._mpt_role = "muted" if done else "ink"
+            title.pack(side="left")
+            pr = t.get("priority") or "Normal"
+            pill = ctk.CTkLabel(row, text=pr, fg_color=TASK_PRIORITY_COLORS.get(pr, "#475569"),
+                                text_color="white", corner_radius=10, padx=8, pady=2, font=FONT_SM_B)
+            pill.pack(side="right", padx=(8, 0))
+            due = t.get("due_date") or ""
+            try:
+                overdue = bool(due) and not done and date.fromisoformat(due) < today
+            except Exception:
+                overdue = False
+            link = ""
+            if t.get("case_id"):
+                c = get_case(self.con, t["case_id"])
+                link += (ui_s("Case") + ": " + (c.get("journalist_name") if c else t["case_id"]) + "  ")
+            if t.get("partner_id"):
+                p = get_contact_partner(self.con, t["partner_id"])
+                link += (ui_s("Partner") + ": " + (p.get("org_name") if p else t["partner_id"]))
+            meta = "%s: %s%s%s" % (ui_s("Due date"), due or "—",
+                                   ("  (%s)" % ui_s("overdue")) if overdue else "",
+                                   ("   " + link) if link else "")
+            m = ctk.CTkLabel(card, text=meta, text_color=("#E11D48" if overdue else T2("muted")),
+                             font=FONT_SM, anchor="w")
+            m._mpt_role = "kill" if overdue else "muted"
+            m.pack(fill="x", padx=12, pady=(0, 6))
+            ctk.CTkButton(card, text=ui_s("Delete"), height=24, corner_radius=12, width=70,
+                          font=FONT_SM, text_color="#9E1B32",
+                          command=lambda tid=t["id"]: (delete_task(self.con, tid), self.refresh())
+                          ).pack(anchor="e", padx=12, pady=(0, 6))
+
         def _on_main_tab(self):
             # PillTabs keeps every tab frame mounted (pack/pack_forget), so a clean
             # tab switches instantly: no widget rebuilds, no SQLite queries.
@@ -5190,6 +6284,18 @@ def build_gui():
                 if getattr(self, "_dirty_journalists", False):
                     self._dirty_journalists = False
                     self.refresh_journalists()
+            elif tab == "Cases":
+                if getattr(self, "_dirty_cases", False):
+                    self._dirty_cases = False
+                    self.refresh_cases()
+            elif tab == "Directory":
+                if getattr(self, "_dirty_directory", False):
+                    self._dirty_directory = False
+                    self.refresh_directory()
+            elif tab == "Actions":
+                if getattr(self, "_dirty_actions", False):
+                    self._dirty_actions = False
+                    self.refresh_actions()
 
         def reset_ov_filters(self):
             for cbo in self.ov_filters.values():
@@ -6302,6 +7408,13 @@ def build_gui():
                 ensure_journalist_for_incident(self.con, rec["victim"], rec["outlet"], rec["state"])
             self.reset_form()
             self.refresh()
+            # let an open dialog (e.g. CaseDialog) refresh its own incident list
+            cb = getattr(self, "_form_on_saved", None)
+            if callable(cb):
+                try:
+                    cb()
+                except Exception:
+                    pass
             # close the Add/Edit modal after a successful save
             dlg = getattr(self, "_form_dialog", None)
             if dlg is not None and dlg.winfo_exists():
@@ -6725,6 +7838,22 @@ def build_gui():
                 self.refresh_overview()
             else:
                 self._dirty_overview = True
+            # Phase 4 tabs + overdue/urgent Cases badge
+            if getattr(self, "cases_scroll", None) is not None:
+                self.refresh_cases()
+            if getattr(self, "dir_scroll", None) is not None:
+                self.refresh_directory()
+            if getattr(self, "tasks_scroll", None) is not None:
+                self.refresh_actions()
+            try:
+                n = urgent_open_cases(self.con)
+                btn = self.tabs._btns.get("Cases")
+                if btn is not None:
+                    txt = ("Cases (%d)" % n) if n else "Cases"
+                    btn.configure(text=ui_s("Cases") + (" (%d)" % n if n else ""),
+                                  width=max(92, int(7.5 * len(txt)) + 40))
+            except Exception:
+                pass
 
         def refresh_table(self):
             self.table.clear()

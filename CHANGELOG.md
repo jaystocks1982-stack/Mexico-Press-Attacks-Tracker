@@ -1,5 +1,22 @@
 # Changelog
 
+## v3.0.0 — 2026-12-27
+
+### Features (Phase 4: case management, directory, action queue)
+- **5 new synced tables** (`support_cases`, `case_logs`, `contacts_journalists`, `contacts_partners`, `tasks`) in SQLite + `supabase_schema.sql` (TEXT pk, `updated_at`, `deleted_at` tombstones, RLS authenticated-only, triggers, grants, realtime). All deletes are soft; UI queries filter `deleted_at IS NULL`; CSV/JSON exports still incidents-only.
+- **Cases tab** — cards sorted by risk then overdue check-in, with risk pill, live incident count/latest (matched by name), red overdue last-contact, support roll-up, and a `Cases (n)` badge on the nav for overdue Critical/High. Case modal: risk/check-in/summary/notes, 7-category support checklist (status + note), linked partners, clickable Recent Incidents (opens the incident editor, list refreshes on save), Check-in Log quick-add (auto-bumps `last_contacted_at`), Generate Brief → clipboard.
+- **Directory tab** — Journalists | Partners & Stakeholders toggle, search, CRUD, quick buttons Open Case / View Dossier.
+- **Actions tab** — quick-add task bar, filter pills (Overdue / Today-Week / Urgent / All Open / Done), one-tap Open↔Done checkbox.
+- **Top navbar** — right-side controls (flag, Dark mode, EN/ES, Sync, ⚙) are packed before the center tabs so they can never clip at 1280–1440px; pills/search/flag slimmed down.
+- **Mobile PWA parity** (`mexico-press-tracker-mobile`): 5-tab bottom nav (Records | Cases | Directory | Actions | Overview), logout in header, Cases/Directory/Actions views with identical soft-delete + `updated_at` sync semantics.
+
+### Fixes
+- **Sync watermark bug:** `last_sync_at` now only advances when ALL tables sync cleanly — a skipped table (e.g. 404 before its SQL ran) no longer permanently hides rows from incremental sync. Sync popup lists skipped tables.
+- **Naive vs tz-aware timestamp comparison** in LWW merge fixed (legacy local timestamps treated as UTC).
+- NumPy DLL bundling hardening from v2.2.1 kept (`--collect-all numpy`, arm64 purge).
+- Selftest: 98/98 PASS (13 Phase 4 checks: new-table sync cols, case CRUD/tombstone, LWW push+pull on all 5 new tables).
+
+
 ## v2.2.2 — 2026-12-24
 
 ### Fixes (Overview charts)
